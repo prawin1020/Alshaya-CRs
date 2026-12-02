@@ -3,8 +3,18 @@
 
    Read-only. Checks whether the database is really running the fixed
    ALS_INT_CI_SHIP_COST_PKG, and when the rows in ALS_INT_CI_SHIP_COST were written.
-   Run as RMSINT in the SAME connection where the package was deployed and tested.
-   SQL Developer: F5 (Run Script).
+   Runs from the read-only schema (no RMSINT login needed). SQL Developer: F5.
+
+   What the read-only user can see:
+     V1, V2, V3, V5, V6, V8  -> work with the current grants (EXECUTE on the
+                                package, SELECT on the tables)
+     V4 (deployed body text) -> needs:  GRANT DEBUG ON RMSINT.ALS_INT_CI_SHIP_COST_PKG TO <ro_user>;
+                                EXECUTE alone only shows the package spec.
+     V7 (other writers)      -> only shows code/triggers the read-only user can
+                                access; full answer needs SELECT_CATALOG_ROLE
+                                (V7b uses DBA_ views, fails harmlessly without it).
+   V2 + V5 alone tell whether the rows were written before or after the fix
+   was compiled.
    ============================================================================= */
 
 SET DEFINE ON
@@ -34,7 +44,7 @@ SELECT owner, type, line, position, text
  ORDER BY owner, type, sequence;
 
 
-/* V4. Is the fix in the deployed body?
+/* V4. Is the fix in the deployed body?  (no rows = missing DEBUG grant)
        Fixed body: 'TO_CHAR(W.WH)' and 'XR.BRAND' lines present, no 'W.WH = XR.ATTRIBUTE_1',
        no 'TSFDETAIL          TD' in the FROM list. */
 SELECT owner, line, TRIM(text) AS text
@@ -73,6 +83,18 @@ SELECT owner, name, type, line, TRIM(text) AS text
 
 SELECT owner, trigger_name, triggering_event, status
   FROM all_triggers
+ WHERE table_name IN ('ALS_INT_CI_SHIP_COST', 'ALS_INT_CI_SHIP_COST_HIST');
+
+/* V7b. Same, database-wide. Needs SELECT_CATALOG_ROLE; ORA-00942 here just means no grant. */
+SELECT owner, name, type, line, TRIM(text) AS text
+  FROM dba_source
+ WHERE UPPER(text) LIKE '%ALS_INT_CI_SHIP_COST%'
+   AND (UPPER(text) LIKE '%INSERT%' OR UPPER(text) LIKE '%MERGE%' OR UPPER(text) LIKE '%UPDATE%')
+   AND name <> 'ALS_INT_CI_SHIP_COST_PKG'
+ ORDER BY owner, name, line;
+
+SELECT owner, trigger_name, triggering_event, status
+  FROM dba_triggers
  WHERE table_name IN ('ALS_INT_CI_SHIP_COST', 'ALS_INT_CI_SHIP_COST_HIST');
 
 
