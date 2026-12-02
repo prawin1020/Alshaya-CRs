@@ -1,0 +1,172 @@
+/* =============================================================================
+   ship_cost_diagnostics.sql
+
+   Read-only checks for ALS_INT_CI_SHIP_COST_PKG on ONE shipment.
+   Each query is independent. In SQL Developer either:
+     - press F5 (Run Script) to run everything into Script Output, or
+     - put the cursor in one query and press Ctrl+Enter to see it as a grid.
+   Run as RMSINT (same schema as the package).
+
+   Only change the shipment number on the DEFINE line below.
+   ============================================================================= */
+
+SET DEFINE ON
+DEFINE shipment_no = 593593
+
+
+/* Q1. Columns of the custom tables (to see which XR attribute holds BRAND,
+       and the grain of ASN stage / HB attribs) */
+SELECT owner, table_name, column_id, column_name, data_type, data_length, nullable
+  FROM all_tab_columns
+ WHERE table_name IN ('ALS_INT_CROSS_REF', 'ALS_INT_ASN_STG', 'ALS_INT_HB_ATTRIBS',
+                      'ALS_INT_CI_SHIP_COST')
+ ORDER BY owner, table_name, column_id;
+
+
+/* Q2. Primary / unique keys of the tables used by the cursor */
+SELECT k.owner, k.table_name, k.constraint_name, k.constraint_type,
+       LISTAGG(cc.column_name, ', ') WITHIN GROUP (ORDER BY cc.position) AS key_columns
+  FROM all_constraints k
+  JOIN all_cons_columns cc
+    ON cc.owner = k.owner AND cc.constraint_name = k.constraint_name
+ WHERE k.constraint_type IN ('P', 'U')
+   AND k.table_name IN ('ALS_INT_CROSS_REF', 'ALS_INT_ASN_STG', 'ALS_INT_HB_ATTRIBS',
+                        'ALS_INT_CI_SHIP_COST', 'SHIPSKU', 'TSFDETAIL', 'TSFDETAIL_CHRG',
+                        'ALLOC_HEADER', 'ALLOC_DETAIL', 'ALLOC_CHRG')
+ GROUP BY k.owner, k.table_name, k.constraint_name, k.constraint_type
+ ORDER BY k.owner, k.table_name;
+
+
+/* Q3. Cross-ref: warehouses that have more than one active row (brand repeat) */
+SELECT xr.attribute_1 AS wh, COUNT(*) AS xref_rows
+  FROM als_int_cross_ref xr
+ WHERE xr.entity_type  = 'WAREHOUSE'
+   AND xr.attribute_36 = 'Y'
+ GROUP BY xr.attribute_1
+HAVING COUNT(*) > 1
+ ORDER BY 2 DESC, 1;
+
+
+/* Q4. Cross-ref rows for this shipment's from/to locations */
+SELECT xr.*
+  FROM als_int_cross_ref xr
+ WHERE xr.entity_type = 'WAREHOUSE'
+   AND xr.attribute_1 IN (SELECT TO_CHAR(sh.from_loc) FROM shipment sh WHERE sh.shipment = &shipment_no
+                          UNION
+                          SELECT TO_CHAR(sh.to_loc)   FROM shipment sh WHERE sh.shipment = &shipment_no);
+
+
+/* Q5. Shipment header and WH / physical WH of its locations */
+SELECT sh.* FROM shipment sh WHERE sh.shipment = &shipment_no;
+
+SELECT w.wh, w.wh_name, w.wh_name_secondary, w.physical_wh, w.stockholding_ind, w.currency_code
+  FROM wh w
+ WHERE w.wh          IN (SELECT from_loc FROM shipment WHERE shipment = &shipment_no
+                         UNION SELECT to_loc FROM shipment WHERE shipment = &shipment_no)
+    OR w.physical_wh IN (SELECT from_loc FROM shipment WHERE shipment = &shipment_no
+                         UNION SELECT to_loc FROM shipment WHERE shipment = &shipment_no)
+ ORDER BY w.physical_wh, w.wh;
+
+
+/* Q6. ASN staging rows for the shipment (more than one 'TSF'/'Create' row = duplication) */
+SELECT asn.*
+  FROM als_int_asn_stg asn
+ WHERE asn.shipment_no = &shipment_no
+ ORDER BY asn.create_datetime;
+
+
+/* Q7. SHIPSKU lines with item brand (brand = first 3 chars of division name) */
+SELECT sk.seq_no, sk.item, sk.distro_type, sk.distro_no, sk.carton,
+       sk.qty_expected, sk.unit_cost,
+       im.division, dv.div_name, SUBSTR(dv.div_name, 1, 3) AS brand
+  FROM shipsku sk
+  JOIN v_item_master im ON im.item = sk.item
+  JOIN division dv      ON dv.division = im.division
+ WHERE sk.shipment = &shipment_no
+ ORDER BY sk.item, sk.distro_no, sk.seq_no;
+
+
+/* Q8. HB attribs: items on the shipment with more than one row */
+SELECT hb.rms_item_id, COUNT(*) AS hb_rows,
+       LISTAGG(hb.part_number, ', ') WITHIN GROUP (ORDER BY hb.part_number) AS part_numbers
+  FROM als_int_hb_attribs hb
+ WHERE hb.rms_item_id IN (SELECT item FROM shipsku WHERE shipment = &shipment_no)
+ GROUP BY hb.rms_item_id
+HAVING COUNT(*) > 1;
+
+
+/* Q9. TSFDETAIL: items on more than one tsf_seq_no for the shipment's transfers */
+SELECT td.tsf_no, td.item, COUNT(*) AS seq_lines,
+       LISTAGG(td.tsf_seq_no, ',') WITHIN GROUP (ORDER BY td.tsf_seq_no) AS tsf_seq_nos,
+       SUM(td.tsf_qty) AS tsf_qty
+  FROM tsfdetail td
+ WHERE td.tsf_no IN (SELECT distro_no FROM shipsku
+                      WHERE shipment = &shipment_no AND distro_type = 'T')
+ GROUP BY td.tsf_no, td.item
+HAVING COUNT(*) > 1
+ ORDER BY td.tsf_no, td.item;
+
+
+/* Q10. Up-charges per transfer line: same charge on every seq of an item? */
+SELECT tc.*
+  FROM tsfdetail_chrg tc
+ WHERE tc.tsf_no IN (SELECT distro_no FROM shipsku
+                      WHERE shipment = &shipment_no AND distro_type = 'T')
+ ORDER BY tc.tsf_no, tc.item, tc.tsf_seq_no;
+
+
+/* Q11. Row fan-out: QTY_EXPECTED after each join the package makes (TSF branch,
+        watermark filter left out). Any step above 'SHIPSKU only' multiplies rows. */
+SELECT '1 SHIPSKU only' AS step, COUNT(*) AS row_cnt, SUM(sk.qty_expected) AS qty
+  FROM shipsku sk
+ WHERE sk.shipment = &shipment_no AND sk.distro_type = 'T'
+UNION ALL
+SELECT '2 + ASN_STG', COUNT(*), SUM(sk.qty_expected)
+  FROM shipsku sk
+  JOIN als_int_asn_stg asn ON asn.shipment_no = sk.shipment
+                          AND asn.doc_type = 'TSF' AND asn.action_type = 'Create'
+ WHERE sk.shipment = &shipment_no AND sk.distro_type = 'T'
+UNION ALL
+SELECT '3 + CROSS_REF on WH', COUNT(*), SUM(sk.qty_expected)
+  FROM shipsku sk
+  JOIN shipment sh ON sh.shipment = sk.shipment
+  JOIN als_int_cross_ref xr ON xr.attribute_1 = TO_CHAR(sh.from_loc)
+                           AND xr.entity_type = 'WAREHOUSE' AND xr.attribute_36 = 'Y'
+ WHERE sk.shipment = &shipment_no AND sk.distro_type = 'T'
+UNION ALL
+SELECT '4 + HB_ATTRIBS (outer)', COUNT(*), SUM(sk.qty_expected)
+  FROM shipsku sk
+  LEFT JOIN als_int_hb_attribs hb ON hb.rms_item_id = sk.item
+ WHERE sk.shipment = &shipment_no AND sk.distro_type = 'T'
+UNION ALL
+SELECT '5 + TSFHEAD', COUNT(*), SUM(sk.qty_expected)
+  FROM shipsku sk
+  JOIN tsfhead th ON th.tsf_no = sk.distro_no
+ WHERE sk.shipment = &shipment_no AND sk.distro_type = 'T'
+UNION ALL
+SELECT '6 + TSFDETAIL', COUNT(*), SUM(sk.qty_expected)
+  FROM shipsku sk
+  JOIN tsfdetail td ON td.tsf_no = sk.distro_no AND td.item = sk.item
+ WHERE sk.shipment = &shipment_no AND sk.distro_type = 'T';
+
+
+/* Q12. Same fan-out check for the allocation branch */
+SELECT '1 SHIPSKU only' AS step, COUNT(*) AS row_cnt, SUM(sk.qty_expected) AS qty
+  FROM shipsku sk
+ WHERE sk.shipment = &shipment_no AND sk.distro_type = 'A'
+UNION ALL
+SELECT '2 + ALLOC_HEADER/DETAIL/VW', COUNT(*), SUM(sk.qty_expected)
+  FROM shipsku sk, shipment sh, alloc_header ah, alloc_detail ad, wh vw
+ WHERE sk.shipment = &shipment_no AND sk.distro_type = 'A'
+   AND sh.shipment = sk.shipment
+   AND sk.distro_no = ah.alloc_no AND sk.item = ah.item
+   AND ah.alloc_no  = ad.alloc_no
+   AND ad.to_loc    = DECODE(ad.to_loc_type, 'W', vw.wh, sh.to_loc)
+   AND vw.wh(+)          = ad.to_loc
+   AND vw.physical_wh(+) = sh.to_loc;
+
+
+/* Q13. What the package actually wrote for this shipment */
+SELECT c.* FROM als_int_ci_ship_cost c      WHERE c.shipment_no = &shipment_no ORDER BY c.item;
+
+SELECT h.* FROM als_int_ci_ship_cost_hist h WHERE h.shipment_no = &shipment_no ORDER BY h.item;
