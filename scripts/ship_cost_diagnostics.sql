@@ -170,3 +170,38 @@ SELECT '2 + ALLOC_HEADER/DETAIL/VW', COUNT(*), SUM(sk.qty_expected)
 SELECT c.* FROM als_int_ci_ship_cost c      WHERE c.shipment_no = &shipment_no ORDER BY c.item;
 
 SELECT h.* FROM als_int_ci_ship_cost_hist h WHERE h.shipment_no = &shipment_no ORDER BY h.item;
+
+
+/* Q14. Fixed cursor (TSF branch) for this shipment, without the watermark.
+        Expect SHIP_QTY = SUM(SHIPSKU.QTY_EXPECTED) per item, e.g. 2 and 22 for 593593. */
+SELECT NVL(hb.part_number, sk.item)  AS ci_item,
+       sk.item                       AS rms_item,
+       SUBSTR(dv.div_name, 1, 3)     AS brand,
+       SUM(NVL(sk.qty_expected, 0))  AS qty_expected,
+       AVG(sk.unit_cost)             AS unit_cost,
+       sk.distro_no,
+       (SELECT MIN(td.tsf_seq_no) FROM tsfdetail td
+         WHERE td.tsf_no = sk.distro_no AND td.item = sk.item) AS tsf_seq_no,
+       th.from_loc AS chrg_from_loc, th.to_loc AS chrg_to_loc
+  FROM shipment sh, shipsku sk, wh w, als_int_hb_attribs hb,
+       v_item_master im, division dv, tsfhead th
+ WHERE sh.shipment      = &shipment_no
+   AND sh.shipment      = sk.shipment
+   AND sh.from_loc      = w.wh
+   AND sk.item          = im.item
+   AND im.division      = dv.division
+   AND sk.item          = hb.rms_item_id(+)
+   AND sh.from_loc_type = 'W'
+   AND EXISTS (SELECT 1 FROM als_int_asn_stg asn
+                WHERE asn.shipment_no = sh.shipment
+                  AND asn.doc_type = 'TSF' AND asn.action_type = 'Create')
+   AND EXISTS (SELECT 1 FROM als_int_cross_ref xr
+                WHERE xr.entity_type  = 'WAREHOUSE'
+                  AND xr.attribute_1  = TO_CHAR(w.wh)
+                  AND xr.brand        = SUBSTR(dv.div_name, 1, 3)
+                  AND xr.attribute_36 = 'Y')
+   AND sk.distro_type   = 'T'
+   AND sk.distro_no     = th.tsf_no
+ GROUP BY NVL(hb.part_number, sk.item), sk.item, SUBSTR(dv.div_name, 1, 3),
+          sk.distro_no, th.from_loc, th.to_loc
+ ORDER BY sk.item;

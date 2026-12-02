@@ -22,6 +22,25 @@ create or replace PACKAGE BODY ALS_INT_CI_SHIP_COST_PKG AS
 --   SHIP_COST is a per-unit cost, quantity-weighted across all distros / cartons of
 --   the item on the shipment:  SUM(net_unit_cost * qty_expected) / SUM(qty_expected).
 --   (Previously a simple AVG of SHIPSKU.UNIT_COST.)
+--
+-- 02-Dec-2026  Fix SHIP_QTY / SHIP_COST multiplied by duplicate join rows.
+--
+--   Shipment 593593 (900009 -> 900004, 2 SHIPSKU lines, qty 2 + 22) was written as
+--   SHIP_QTY 44 + 484, i.e. 22x, because ALS_INT_CROSS_REF has one row per
+--   brand AND per virtual WH for each physical WH (22 active rows for 900009).
+--   Changes in C_SHIP_LINES, both branches:
+--     - ALS_INT_CROSS_REF is now an EXISTS filter on physical WH + item brand
+--       (XR.BRAND = SUBSTR(DIV_NAME,1,3)) + ATTRIBUTE_36 = 'Y'. It supplies no
+--       output column, so it must never add rows.
+--     - ALS_INT_ASN_STG is now an EXISTS filter, so a shipment with more than one
+--       'TSF'/'Create' ASN row in the window is not counted twice.
+--     - TSFDETAIL is no longer joined. An item on several TSF_SEQ_NO lines repeated
+--       every SHIPSKU line once per seq. The seq is only needed for the up-charge
+--       lookup, so it is taken as MIN(TSF_SEQ_NO) of the item on the transfer.
+--     - TSFHEAD stays: it is one row per transfer and gives the virtual from/to
+--       WH that TSFDETAIL_CHRG is keyed on (SHIPMENT holds the physical WH).
+--     - XR.ATTRIBUTE_1 is compared with TO_CHAR(W.WH) instead of an implicit
+--       VARCHAR2 -> NUMBER conversion.
 ------------------------------------------------------------------------------------------
 
 ------------------------------------------------------------------------------------------
@@ -148,7 +167,8 @@ IS
    --  Branch 1 - Transfers  (SHIPSKU.DISTRO_TYPE = 'T') -> TSFDETAIL_CHRG
    --     from = TSFHEAD.FROM_LOC (virtual WH)
    --     to   = TSFHEAD.TO_LOC
-   --     seq  = TSFDETAIL.TSF_SEQ_NO
+   --     seq  = MIN(TSFDETAIL.TSF_SEQ_NO) of the item on the transfer
+   --            (scalar subquery, so SHIPSKU lines are never repeated)
    --
    --  Branch 2 - Allocations (SHIPSKU.DISTRO_TYPE = 'A') -> ALLOC_CHRG
    --     from = ALLOC_HEADER.WH (virtual WH; drives value-based comps)
@@ -172,40 +192,46 @@ IS
              AVG(SK.UNIT_COST) UNIT_COST,
              SK.DISTRO_TYPE,
              SK.DISTRO_NO,
-             TD.TSF_SEQ_NO,
+             (SELECT MIN(TD.TSF_SEQ_NO)
+                FROM TSFDETAIL TD
+               WHERE TD.TSF_NO = SK.DISTRO_NO
+                 AND TD.ITEM   = SK.ITEM)    TSF_SEQ_NO,
              TH.FROM_LOC                     CHRG_FROM_LOC,
              TH.FROM_LOC_TYPE                CHRG_FROM_LOC_TYPE,
              TH.TO_LOC                       CHRG_TO_LOC,
              TH.TO_LOC_TYPE                  CHRG_TO_LOC_TYPE
-        FROM ALS_INT_ASN_STG    ASN,
-             SHIPMENT           SH,
+        FROM SHIPMENT           SH,
              SHIPSKU            SK,
              WH                 W,
              ALS_INT_HB_ATTRIBS HB,
-             ALS_INT_CROSS_REF  XR,
              V_ITEM_MASTER      IM,
              DIVISION           DV,
-             TSFHEAD            TH,
-             TSFDETAIL          TD
-       WHERE ASN.SHIPMENT_NO  = SH.SHIPMENT
-         AND SH.SHIPMENT      = SK.SHIPMENT
+             TSFHEAD            TH
+       WHERE SH.SHIPMENT      = SK.SHIPMENT
          AND SH.FROM_LOC      = W.WH
          AND SK.ITEM          = IM.ITEM
          AND IM.DIVISION      = DV.DIVISION
          AND SK.ITEM          = HB.RMS_ITEM_ID(+)
-         AND W.WH             = XR.ATTRIBUTE_1
-         AND XR.ENTITY_TYPE   = 'WAREHOUSE'
-         AND XR.ATTRIBUTE_36  = 'Y'
          AND SH.FROM_LOC_TYPE = 'W'
-         AND ASN.DOC_TYPE     = 'TSF'
-         AND ASN.ACTION_TYPE  = 'Create'
-         AND ASN.CREATE_DATETIME >  L_last_update_date
-         AND ASN.CREATE_DATETIME <= L_curr_watermark
+         -- ASN created in this run's window (filter only: one row per SHIPSKU line)
+         AND EXISTS (SELECT 1
+                       FROM ALS_INT_ASN_STG ASN
+                      WHERE ASN.SHIPMENT_NO      = SH.SHIPMENT
+                        AND ASN.DOC_TYPE         = 'TSF'
+                        AND ASN.ACTION_TYPE      = 'Create'
+                        AND ASN.CREATE_DATETIME  >  L_last_update_date
+                        AND ASN.CREATE_DATETIME  <= L_curr_watermark)
+         -- From WH enabled for the item's brand. Cross-ref has one row per
+         -- brand and per virtual WH for each physical WH, so filter only.
+         AND EXISTS (SELECT 1
+                       FROM ALS_INT_CROSS_REF XR
+                      WHERE XR.ENTITY_TYPE   = 'WAREHOUSE'
+                        AND XR.ATTRIBUTE_1   = TO_CHAR(W.WH)
+                        AND XR.BRAND         = SUBSTR(DV.DIV_NAME,1,3)
+                        AND XR.ATTRIBUTE_36  = 'Y')
          --
          AND SK.DISTRO_TYPE   = 'T'
          AND SK.DISTRO_NO     = TH.TSF_NO
-         AND TH.TSF_NO        = TD.TSF_NO
-         AND SK.ITEM          = TD.ITEM
 	  GROUP BY SH.SHIPMENT,
              SH.BOL_NO,
              NVL(HB.PART_NUMBER, SK.ITEM)    ,
@@ -216,7 +242,6 @@ IS
              SUBSTR(DV.DIV_NAME,1,3)         ,
              SK.DISTRO_TYPE,
              SK.DISTRO_NO,
-             TD.TSF_SEQ_NO,
              TH.FROM_LOC                     ,
              TH.FROM_LOC_TYPE                ,
              TH.TO_LOC                       ,
@@ -242,31 +267,37 @@ IS
              'W'                             CHRG_FROM_LOC_TYPE,
              AD.TO_LOC                       CHRG_TO_LOC,
              AD.TO_LOC_TYPE                  CHRG_TO_LOC_TYPE
-        FROM ALS_INT_ASN_STG    ASN,
-             SHIPMENT           SH,
+        FROM SHIPMENT           SH,
              SHIPSKU            SK,
              WH                 W,
              ALS_INT_HB_ATTRIBS HB,
-             ALS_INT_CROSS_REF  XR,
              V_ITEM_MASTER      IM,
              DIVISION           DV,
              ALLOC_HEADER       AH,
              ALLOC_DETAIL       AD,
              WH                 VW
-       WHERE ASN.SHIPMENT_NO  = SH.SHIPMENT
-         AND SH.SHIPMENT      = SK.SHIPMENT
+       WHERE SH.SHIPMENT      = SK.SHIPMENT
          AND SH.FROM_LOC      = W.WH
          AND SK.ITEM          = IM.ITEM
          AND IM.DIVISION      = DV.DIVISION
          AND SK.ITEM          = HB.RMS_ITEM_ID(+)
-         AND W.WH             = XR.ATTRIBUTE_1
-         AND XR.ENTITY_TYPE   = 'WAREHOUSE'
-         AND XR.ATTRIBUTE_36  = 'Y'
          AND SH.FROM_LOC_TYPE = 'W'
-         AND ASN.DOC_TYPE     = 'TSF'
-         AND ASN.ACTION_TYPE  = 'Create'
-         AND ASN.CREATE_DATETIME >  L_last_update_date
-         AND ASN.CREATE_DATETIME <= L_curr_watermark
+         -- ASN created in this run's window (filter only: one row per SHIPSKU line)
+         AND EXISTS (SELECT 1
+                       FROM ALS_INT_ASN_STG ASN
+                      WHERE ASN.SHIPMENT_NO      = SH.SHIPMENT
+                        AND ASN.DOC_TYPE         = 'TSF'
+                        AND ASN.ACTION_TYPE      = 'Create'
+                        AND ASN.CREATE_DATETIME  >  L_last_update_date
+                        AND ASN.CREATE_DATETIME  <= L_curr_watermark)
+         -- From WH enabled for the item's brand. Cross-ref has one row per
+         -- brand and per virtual WH for each physical WH, so filter only.
+         AND EXISTS (SELECT 1
+                       FROM ALS_INT_CROSS_REF XR
+                      WHERE XR.ENTITY_TYPE   = 'WAREHOUSE'
+                        AND XR.ATTRIBUTE_1   = TO_CHAR(W.WH)
+                        AND XR.BRAND         = SUBSTR(DV.DIV_NAME,1,3)
+                        AND XR.ATTRIBUTE_36  = 'Y')
          --
          AND SK.DISTRO_TYPE   = 'A'
          AND SK.DISTRO_NO     = AH.ALLOC_NO
