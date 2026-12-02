@@ -205,3 +205,31 @@ SELECT NVL(hb.part_number, sk.item)  AS ci_item,
  GROUP BY NVL(hb.part_number, sk.item), sk.item, SUBSTR(dv.div_name, 1, 3),
           sk.distro_no, th.from_loc, th.to_loc
  ORDER BY sk.item;
+
+
+/* Q15. Up-charges on the allocations of the shipment (ALLOC_CHRG), to check the
+        amount the package strips from SHIPSKU.UNIT_COST for allocation lines. */
+SELECT ac.*
+  FROM alloc_chrg ac
+ WHERE ac.alloc_no IN (SELECT distro_no FROM shipsku
+                        WHERE shipment = &shipment_no AND distro_type = 'A')
+ ORDER BY ac.alloc_no, ac.to_loc, ac.item, ac.comp_id;
+
+/* Q16. The up-charge components behind those charges (rate, basis, currency) */
+SELECT e.comp_id, e.comp_desc, e.comp_type, e.calc_basis, e.cost_basis,
+       e.comp_rate, e.comp_currency, e.per_count, e.per_count_uom, e.up_chrg_group
+  FROM elc_comp e
+ WHERE e.comp_id IN (SELECT ac.comp_id FROM alloc_chrg ac
+                      WHERE ac.alloc_no IN (SELECT distro_no FROM shipsku
+                                             WHERE shipment = &shipment_no AND distro_type = 'A')
+                     UNION
+                     SELECT tc.comp_id FROM tsfdetail_chrg tc
+                      WHERE tc.tsf_no IN (SELECT distro_no FROM shipsku
+                                           WHERE shipment = &shipment_no AND distro_type = 'T'));
+
+/* Q17. Primary currency and the store's currency (charges are calculated in primary) */
+SELECT so.currency_code AS primary_currency FROM system_options so;
+
+SELECT s.store, s.store_name, s.currency_code
+  FROM store s
+ WHERE s.store IN (SELECT to_loc FROM shipment WHERE shipment = &shipment_no AND to_loc_type = 'S');
