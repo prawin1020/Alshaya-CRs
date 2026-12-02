@@ -233,3 +233,27 @@ SELECT so.currency_code AS primary_currency FROM system_options so;
 SELECT s.store, s.store_name, s.currency_code
   FROM store s
  WHERE s.store IN (SELECT to_loc FROM shipment WHERE shipment = &shipment_no AND to_loc_type = 'S');
+
+
+/* Q18. Cross-check of SHIP_COST: SHIPSKU.UNIT_COST = from-loc WAC + up-charge at ship
+        time, so net cost should be close to the from-loc WAC (AV_COST) and to the
+        transfer-out cost RMS booked (TRAN_DATA 30/32, if not yet purged). */
+SELECT sk.item, sk.distro_type, sk.distro_no,
+       NVL(th.from_loc, ah.wh) AS from_vwh,
+       sk.unit_cost            AS shipsku_unit_cost,
+       ils.av_cost             AS from_vwh_av_cost_now,
+       sk.unit_cost - ils.av_cost AS implied_upcharge
+  FROM shipsku sk
+  LEFT JOIN tsfhead th      ON sk.distro_type = 'T' AND th.tsf_no   = sk.distro_no
+  LEFT JOIN alloc_header ah ON sk.distro_type = 'A' AND ah.alloc_no = sk.distro_no
+  LEFT JOIN item_loc_soh ils ON ils.item = sk.item AND ils.loc = NVL(th.from_loc, ah.wh)
+ WHERE sk.shipment = &shipment_no
+ ORDER BY sk.item;
+
+SELECT td.item, td.location, td.tran_code, td.tran_date, td.ref_no_1, td.units,
+       td.total_cost, ROUND(td.total_cost / NULLIF(td.units, 0), 4) AS unit_cost_booked
+  FROM tran_data td
+ WHERE td.item IN (SELECT item FROM shipsku WHERE shipment = &shipment_no)
+   AND td.ref_no_1 IN (SELECT distro_no FROM shipsku WHERE shipment = &shipment_no)
+   AND td.tran_code IN (28, 29, 30, 32)
+ ORDER BY td.item, td.tran_code, td.location;
