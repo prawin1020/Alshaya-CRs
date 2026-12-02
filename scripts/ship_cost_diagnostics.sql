@@ -257,3 +257,47 @@ SELECT td.item, td.location, td.tran_code, td.tran_date, td.ref_no_1, td.units,
    AND td.ref_no_1 IN (SELECT distro_no FROM shipsku WHERE shipment = &shipment_no)
    AND td.tran_code IN (28, 29, 30, 32)
  ORDER BY td.item, td.tran_code, td.location;
+
+
+/* Q19. Preview of SHIP_COST with the charges as defined (same formula as the package):
+        net = (UNIT_COST - specific per unit) / (1 + value% / 100).
+        Non-pack items, charges in the from-loc currency; run before deploying. */
+WITH lines AS (
+   SELECT sk.shipment, sk.item, sk.distro_type, sk.distro_no, sk.qty_expected, sk.unit_cost,
+          NVL(th.from_loc, ah.wh) AS from_vwh,
+          (SELECT MIN(td.tsf_seq_no) FROM tsfdetail td
+            WHERE td.tsf_no = sk.distro_no AND td.item = sk.item) AS tsf_seq_no,
+          th.to_loc AS tsf_to_loc
+     FROM shipsku sk
+     LEFT JOIN tsfhead th      ON sk.distro_type = 'T' AND th.tsf_no   = sk.distro_no
+     LEFT JOIN alloc_header ah ON sk.distro_type = 'A' AND ah.alloc_no = sk.distro_no
+    WHERE sk.shipment = &shipment_no
+), chrg AS (
+   SELECT l.shipment, l.item, l.distro_no, ec.calc_basis, tc.comp_id, tc.comp_rate,
+          tc.per_count, tc.comp_currency
+     FROM lines l
+     JOIN tsfdetail_chrg tc ON tc.tsf_no = l.distro_no AND tc.tsf_seq_no = l.tsf_seq_no
+                           AND tc.item = l.item AND tc.from_loc = l.from_vwh
+                           AND tc.to_loc = l.tsf_to_loc
+     JOIN elc_comp ec       ON ec.comp_id = tc.comp_id
+    WHERE l.distro_type = 'T'
+   UNION ALL
+   SELECT l.shipment, l.item, l.distro_no, ec.calc_basis, ac.comp_id, ac.comp_rate,
+          ac.per_count, ac.comp_currency
+     FROM lines l
+     JOIN alloc_chrg ac ON ac.alloc_no = l.distro_no AND ac.item = l.item
+     JOIN elc_comp ec   ON ec.comp_id = ac.comp_id
+    WHERE l.distro_type = 'A'
+)
+SELECT l.item, l.distro_type, l.distro_no, l.qty_expected, l.unit_cost,
+       LISTAGG(c.comp_id || ' ' || c.calc_basis || ' ' || c.comp_rate || ' ' || c.comp_currency, '; ')
+         WITHIN GROUP (ORDER BY c.comp_id)                                   AS charges,
+       NVL(SUM(CASE WHEN c.calc_basis = 'S' THEN c.comp_rate / NVL(NULLIF(c.per_count,0),1) END), 0) AS specific_per_unit,
+       NVL(SUM(CASE WHEN c.calc_basis = 'V' THEN c.comp_rate END), 0)        AS value_pct,
+       ROUND((l.unit_cost
+              - NVL(SUM(CASE WHEN c.calc_basis = 'S' THEN c.comp_rate / NVL(NULLIF(c.per_count,0),1) END), 0))
+             / (1 + NVL(SUM(CASE WHEN c.calc_basis = 'V' THEN c.comp_rate END), 0) / 100), 4) AS net_unit_cost
+  FROM lines l
+  LEFT JOIN chrg c ON c.item = l.item AND c.distro_no = l.distro_no
+ GROUP BY l.item, l.distro_type, l.distro_no, l.qty_expected, l.unit_cost
+ ORDER BY l.item;
