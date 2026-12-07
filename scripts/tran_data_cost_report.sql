@@ -177,7 +177,8 @@ SELECT cr.currency_code, cr.exchange_type, cr.effective_date, cr.exchange_rate,
        v2_booked  = what V2 reads: tran 32 / 38 at the from-loc, ref_no_1 = distro,
                     ref_no_2 = shipment, units > 0, from the first of TRAN_DATA,
                     IF_TRAN_DATA, TRAN_DATA_HISTORY that has rows, EARLIEST row per
-                    item / component (one row per carton; cost does not vary), pack =
+                    item / component by TRAN_DATA_TIMESTAMP (one row per carton; cost
+                    does not vary), pack =
                     SUM(component unit cost * qty in pack).
        v2_rows    = rows found in that table (cartons x components) - for information.
        Both should equal booked to 4 dp. Charge rows: transfer-level only (shipment NULL),
@@ -243,13 +244,13 @@ split AS (
     GROUP BY l.seq_no
 ),
 td AS (
-   SELECT 1 AS prio, t.rowid AS rid, t.item, t.ref_pack_no, t.location, t.tran_date, t.tran_code, t.units, t.total_cost, t.ref_no_1, t.ref_no_2 FROM tran_data t
+   SELECT 1 AS prio, t.rowid AS rid, t.tran_data_timestamp AS ts, t.item, t.ref_pack_no, t.location, t.tran_date, t.tran_code, t.units, t.total_cost, t.ref_no_1, t.ref_no_2 FROM tran_data t
     WHERE t.ref_no_2 = &shipment_no AND t.tran_code IN (32, 38) AND t.units > 0
    UNION ALL
-   SELECT 2, t.rowid, t.item, t.ref_pack_no, t.location, t.tran_date, t.tran_code, t.units, t.total_cost, t.ref_no_1, t.ref_no_2 FROM if_tran_data t
+   SELECT 2, t.rowid, t.tran_data_timestamp, t.item, t.ref_pack_no, t.location, t.tran_date, t.tran_code, t.units, t.total_cost, t.ref_no_1, t.ref_no_2 FROM if_tran_data t
     WHERE t.ref_no_2 = &shipment_no AND t.tran_code IN (32, 38) AND t.units > 0
    UNION ALL
-   SELECT 3, t.rowid, t.item, t.ref_pack_no, t.location, t.tran_date, t.tran_code, t.units, t.total_cost, t.ref_no_1, t.ref_no_2 FROM tran_data_history t
+   SELECT 3, t.rowid, t.tran_data_timestamp, t.item, t.ref_pack_no, t.location, t.tran_date, t.tran_code, t.units, t.total_cost, t.ref_no_1, t.ref_no_2 FROM tran_data_history t
     WHERE t.ref_no_2 = &shipment_no AND t.tran_code IN (32, 38) AND t.units > 0
       AND t.tran_date BETWEEN (SELECT TRUNC(ship_date) - 1 FROM shipment WHERE shipment = &shipment_no)
                           AND (SELECT TRUNC(ship_date) + 7 FROM shipment WHERE shipment = &shipment_no)
@@ -261,7 +262,7 @@ bk_rows AS (
           NVL(v.qty, 1)          AS comp_qty,
           COUNT(*) OVER (PARTITION BY l.seq_no, d.prio) AS rows_in_src,
           ROW_NUMBER() OVER (PARTITION BY l.seq_no, d.prio, d.item
-                             ORDER BY d.tran_date, d.rid) AS rn
+                             ORDER BY d.ts, d.rid) AS rn
      FROM ln l
      JOIN td d
        ON d.location = l.from_vloc

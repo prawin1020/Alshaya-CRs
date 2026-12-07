@@ -80,7 +80,8 @@ create or replace PACKAGE BODY ALS_INT_CI_SHIP_COST_PKG AS
 --   posted per component).
 --   There can be many rows per item (one per carton, no carton reference, units vary;
 --   cost does not), so the cost is taken from the EARLIEST row per item / component
---   (tran_date, then insertion order), never summed across rows:
+--   (TRAN_DATA_TIMESTAMP, same column name in all three tables; ROWID only breaks an
+--   exact tie), never summed across rows:
 --      item  : total_cost / units of the earliest row
 --      pack  : SUM over components of (earliest row total_cost / units) * qty in pack;
 --              used only if every component of the pack (V_PACKSKU_QTY) is found.
@@ -432,7 +433,7 @@ BEGIN
                '  FROM (SELECT TD.TOTAL_COST / TD.UNITS UNIT_COST, ' ||
                '               NVL(V.QTY, 1)            COMP_QTY, ' ||
                '               ROW_NUMBER() OVER (PARTITION BY TD.ITEM ' ||
-               '                                  ORDER BY TD.TRAN_DATE, TD.ROWID) RN ' ||
+               '                                  ORDER BY TD.TRAN_DATA_TIMESTAMP, TD.ROWID) RN ' ||
                '          FROM ' || L_tables(t) || ' TD, V_PACKSKU_QTY V ' ||
                '         WHERE TD.TRAN_CODE IN (32, 38) ' ||
                '           AND TD.LOCATION  = :loc ' ||
