@@ -41,35 +41,79 @@ create or replace PACKAGE BODY ALS_INT_CI_SHIP_COST_PKG AS
 --       WH that TSFDETAIL_CHRG is keyed on (SHIPMENT holds the physical WH).
 --     - XR.ATTRIBUTE_1 is compared with TO_CHAR(W.WH) instead of an implicit
 --       VARCHAR2 -> NUMBER conversion.
+--
+-- 07-Dec-2026  V1 - SHIP_COST = the cost RMS booked on tran 32 / 38 (reverse-engineered).
+--
+--   Checked against TRAN_DATA for shipment 593593 (IC transfer 3028628087, comp
+--   IRU125818 13% value): booked 38 = 80.865 / 39.6045, previous SHIP_COST
+--   80.8652 / 39.6004. Causes, from the UP_CHARGE_SQL / CURRENCY_SQL source:
+--     - On SG / IC transfers CALC_COMP charges value comps on TSFDETAIL.TSF_PRICE,
+--       not on WAC or shipment cost.
+--     - CURRENCY_SQL.CONVERT_BY_LOCATION(...'C'...) rounds to the currency's cost
+--       decimals: the up-charge came back as 11.56 / 5.67, not 11.5602 / 5.6659.
+--     - With shipment passed as NULL (as ADJUST_SHORTAGE does), other value comps
+--       are charged on the from-loc's CURRENT WAC, not the cost at ship time.
+--   GET_UPCHRG_FROM_LOC is replaced by GET_CHRG_SPLIT, which applies CALC_COMP's
+--   rules in the from-loc currency without rounding:
+--     price-based value charges (SG / IC) = TSF_PRICE * rate
+--     other value charges                 = rate * booked cost (solved for)
+--     specific charges                    = UP_CHARGE_SQL.CALC_COMP, comp currency
+--                                           -> from-loc currency at SHIP DATE rate
+--     booked cost = (UNIT_COST - specific - price-based) / (1 + sum of other rates)
+--   C_SHIP_LINES now returns one row per SHIPSKU line (SEQ_NO, SHIP_DATE); the line
+--   cost is not rounded before the quantity-weighted SHIP_COST.
 ------------------------------------------------------------------------------------------
 
 ------------------------------------------------------------------------------------------
--- Cache of up-charge per distro / item / from-loc / to-loc so the up-charge engine
--- is called once per combination within a run.
+-- Cache of the up-charge split per distro line / ship date, resolved once per run.
 ------------------------------------------------------------------------------------------
 TYPE T_CHRG_CACHE IS TABLE OF NUMBER INDEX BY VARCHAR2(400);
-LP_chrg_cache  T_CHRG_CACHE;
+LP_spec_cache   T_CHRG_CACHE;
+LP_fixed_cache  T_CHRG_CACHE;
+LP_pct_cache    T_CHRG_CACHE;
 
 ------------------------------------------------------------------------------------------
--- Function : GET_UPCHRG_FROM_LOC
--- Purpose  : Returns total (profit + expense) up-charge per unit for one transfer /
---            allocation line, in the FROM location's currency. Mirrors the logic in
---            STOCK_ORDER_RECONCILE_SQL.ADJUST_SHORTAGE (L_charge_from_loc).
---            For packs the item is passed with pack_item = NULL, so UP_CHARGE_SQL
---            returns the pack-level charge (buyer pack = sum of component charge * qty),
---            consistent with SHIPSKU.UNIT_COST being a pack-level cost.
---            Franchise transfers return 0 (handled inside UP_CHARGE_SQL).
---            I_distro_type 'T' -> TSFDETAIL_CHRG (tsf_no, tsf_seq_no, from_loc, to_loc, item)
---            I_distro_type 'A' -> ALLOC_CHRG     (alloc_no, to_loc, item); tsf_seq_no is
---                                 passed as NULL, same as ADJUST_SHORTAGE's 'A' branch.
+-- Function : GET_CHRG_SPLIT
+-- Purpose  : Reverse-engineers the up-charge that RMS added to SHIPSKU.UNIT_COST at ship
+--            time, following UP_CHARGE_SQL.CALC_TSF_ALLOC_ITEM_LOC_CHRGS / CALC_COMP, and
+--            returns it split so the caller can recover the cost RMS booked on tran
+--            32 / 38 (the cost STOCK_ORDER_RECONCILE_SQL.ADJUST_SHORTAGE reverses at):
+--
+--              booked cost = (UNIT_COST - O_spec_from - O_fixed_from) / (1 + O_value_pct)
+--
+--            Charge rows, as CALC_TSF_ALLOC_ITEM_LOC_CHRGS reads them (up_chrg_type P + E):
+--              'T' -> TSFDETAIL_CHRG on tsf_no / tsf_seq_no / from_loc / to_loc / item,
+--                     transfer-level rows only (SHIPMENT IS NULL): ADJUST_SHORTAGE calls
+--                     the engine with shipment / ship_seq_no NULL, and that is the cost it
+--                     states the 32 / 38 postings were made at.
+--              'A' -> ALLOC_CHRG on alloc_no / to_loc / item.
+--              Buyer packs ('B'): component rows (PACK_ITEM = pack), weighted by component
+--              qty, and by TRANSFER_COST_SQL.PCT_IN_PACK for value comps, as CALC_COMP does.
+--
+--            Per component, CALC_COMP's rules:
+--              Value ('V'), transfer type SG / IC with TSFDETAIL.TSF_PRICE:
+--                  charge = TSF_PRICE * rate / 100        -> O_fixed_from (from-loc currency)
+--              Value ('V'), otherwise: a percentage of the from-loc cost at ship time,
+--                  which is the booked cost itself        -> O_value_pct (fraction)
+--              Specific ('S'): UP_CHARGE_SQL.CALC_COMP (comp currency, no FX inside),
+--                  converted comp currency -> from-loc currency at the SHIP DATE rate,
+--                  unrounded                              -> O_spec_from
+--            Franchise transfers / allocations carry no up-charge (same as RMS).
+--
+--            Everything stays in the from-loc currency and is not rounded, so the value
+--            charges do not take the primary-currency round trip (and its rounding to
+--            currency decimals) that made the 04-Nov version drift from TRAN_DATA.
 ------------------------------------------------------------------------------------------
-FUNCTION GET_UPCHRG_FROM_LOC
+FUNCTION GET_CHRG_SPLIT
 (
    O_error_message   IN OUT RTK_ERRORS.RTK_TEXT%TYPE,
-   O_chrg_from_loc   IN OUT NUMBER,
+   O_spec_from       IN OUT NUMBER,
+   O_fixed_from      IN OUT NUMBER,
+   O_value_pct       IN OUT NUMBER,
    I_distro_type     IN     SHIPSKU.DISTRO_TYPE%TYPE,
    I_distro_no       IN     SHIPSKU.DISTRO_NO%TYPE,
    I_tsf_seq_no      IN     TSFDETAIL.TSF_SEQ_NO%TYPE,
+   I_ship_date       IN     SHIPMENT.SHIP_DATE%TYPE,
    I_item            IN     SHIPSKU.ITEM%TYPE,
    I_from_loc        IN     SHIPMENT.FROM_LOC%TYPE,
    I_from_loc_type   IN     SHIPMENT.FROM_LOC_TYPE%TYPE,
@@ -78,64 +122,228 @@ FUNCTION GET_UPCHRG_FROM_LOC
 )
 RETURN BOOLEAN
 IS
-   L_key                 VARCHAR2(400);
-   L_total_chrgs_prim    ITEM_EXP_DETAIL.EST_EXP_VALUE%TYPE := 0;
-   L_profit_chrgs_to_loc NUMBER := 0;
-   L_exp_chrgs_to_loc    NUMBER := 0;
+   L_program          VARCHAR2(100) := 'ALS_INT_CI_SHIP_COST_PKG.GET_CHRG_SPLIT';
+   L_key              VARCHAR2(400);
+   L_from_store_type  STORE.STORE_TYPE%TYPE := 'X';
+   L_to_store_type    STORE.STORE_TYPE%TYPE := 'X';
+   L_from_currency    CURRENCIES.CURRENCY_CODE%TYPE;
+   L_pack_ind         ITEM_MASTER.PACK_IND%TYPE;
+   L_pack_type        ITEM_MASTER.PACK_TYPE%TYPE;
+   L_buyer_pack       VARCHAR2(1) := 'N';
+   L_tsf_type         TSFHEAD.TSF_TYPE%TYPE;
+   L_tsf_price        TSFDETAIL.TSF_PRICE%TYPE;
+   L_price_based      BOOLEAN := FALSE;
+   L_weight           NUMBER;
+   L_pct_in_pack      NUMBER;
+   L_est_comp         NUMBER;
+   L_cost_basis_comp  NUMBER;
+   L_est_from         NUMBER;
+
+   CURSOR C_STORE_TYPE(cv_store STORE.STORE%TYPE) IS
+      SELECT STORE_TYPE FROM STORE WHERE STORE = cv_store;
+
+   CURSOR C_TSF_INFO IS
+      SELECT TH.TSF_TYPE,
+             TD.TSF_PRICE
+        FROM TSFHEAD   TH,
+             TSFDETAIL TD
+       WHERE TH.TSF_NO     = TD.TSF_NO
+         AND TH.TSF_NO     = I_distro_no
+         AND TD.ITEM       = I_item
+       ORDER BY DECODE(TD.TSF_SEQ_NO, I_tsf_seq_no, 0, 1), TD.TSF_SEQ_NO;
+
+   -- One row per charge component of the line (component item for buyer packs)
+   CURSOR C_COMPS IS
+      SELECT T.COMP_ID,
+             T.ITEM            COMP_ITEM,
+             T.PACK_ITEM,
+             T.COMP_RATE,
+             T.COMP_CURRENCY,
+             E.CALC_BASIS,
+             NVL(V.QTY, 1)     COMP_QTY
+        FROM TSFDETAIL_CHRG T,
+             ELC_COMP       E,
+             V_PACKSKU_QTY  V
+       WHERE I_distro_type   = 'T'
+         AND T.TSF_NO        = I_distro_no
+         AND T.TSF_SEQ_NO    = I_tsf_seq_no
+         AND T.FROM_LOC      = I_from_loc
+         AND T.TO_LOC        = I_to_loc
+         AND (   (L_buyer_pack = 'N' AND T.ITEM = I_item AND T.PACK_ITEM IS NULL)
+              OR (L_buyer_pack = 'Y' AND T.PACK_ITEM = I_item))
+         AND T.SHIPMENT IS NULL
+         AND E.COMP_ID       = T.COMP_ID
+         AND E.UP_CHRG_TYPE IN ('P', 'E')
+         AND V.PACK_NO(+)    = T.PACK_ITEM
+         AND V.ITEM(+)       = T.ITEM
+      UNION ALL
+      SELECT A.COMP_ID,
+             A.ITEM,
+             A.PACK_ITEM,
+             A.COMP_RATE,
+             A.COMP_CURRENCY,
+             E.CALC_BASIS,
+             NVL(V.QTY, 1)
+        FROM ALLOC_CHRG     A,
+             ELC_COMP       E,
+             V_PACKSKU_QTY  V
+       WHERE I_distro_type   = 'A'
+         AND A.ALLOC_NO      = I_distro_no
+         AND A.TO_LOC        = I_to_loc
+         AND (   (L_buyer_pack = 'N' AND A.ITEM = I_item AND A.PACK_ITEM IS NULL)
+              OR (L_buyer_pack = 'Y' AND A.PACK_ITEM = I_item))
+         AND E.COMP_ID       = A.COMP_ID
+         AND E.UP_CHRG_TYPE IN ('P', 'E')
+         AND V.PACK_NO(+)    = A.PACK_ITEM
+         AND V.ITEM(+)       = A.ITEM;
+
 BEGIN
    L_key := I_distro_type || '|' || I_distro_no || '|' || I_tsf_seq_no || '|' ||
-            I_item        || '|' || I_from_loc  || '|' || I_from_loc_type || '|' ||
-            I_to_loc      || '|' || I_to_loc_type;
+            I_item        || '|' || I_from_loc  || '|' || I_to_loc     || '|' ||
+            TO_CHAR(I_ship_date, 'YYYYMMDD');
 
-   if LP_chrg_cache.EXISTS(L_key) then
-      O_chrg_from_loc := LP_chrg_cache(L_key);
+   if LP_spec_cache.EXISTS(L_key) then
+      O_spec_from  := LP_spec_cache(L_key);
+      O_fixed_from := LP_fixed_cache(L_key);
+      O_value_pct  := LP_pct_cache(L_key);
       return TRUE;
    end if;
 
-   -- Same call pattern as ADJUST_SHORTAGE (shipment / ship_seq_no passed as NULL)
-   if UP_CHARGE_SQL.CALC_TSF_ALLOC_ITEM_LOC_CHRGS(O_error_message,
-                                                  L_total_chrgs_prim,
-                                                  L_profit_chrgs_to_loc,
-                                                  L_exp_chrgs_to_loc,
-                                                  I_distro_type,                                  -- 'T' / 'A'
-                                                  I_distro_no,
-                                                  CASE WHEN I_distro_type = 'T' THEN I_tsf_seq_no ELSE NULL END, -- tsf_seq_no
-                                                  NULL,                                           -- shipment
-                                                  NULL,                                           -- ship_seq_no
-                                                  I_item,
-                                                  NULL,                                           -- pack_item
-                                                  I_from_loc,
-                                                  I_from_loc_type,
-                                                  I_to_loc,
-                                                  I_to_loc_type) = FALSE then
-      return FALSE;
+   O_spec_from  := 0;
+   O_fixed_from := 0;
+   O_value_pct  := 0;
+
+   -- Franchise transfer / allocation: no up-charge (UP_CHARGE_SQL.IS_FRANCHISE_TSF_ALLOC)
+   if I_from_loc_type = 'S' then
+      open C_STORE_TYPE(I_from_loc);
+      fetch C_STORE_TYPE into L_from_store_type;
+      close C_STORE_TYPE;
+   end if;
+   if I_to_loc_type = 'S' then
+      open C_STORE_TYPE(I_to_loc);
+      fetch C_STORE_TYPE into L_to_store_type;
+      close C_STORE_TYPE;
    end if;
 
-   -- Primary currency -> from-loc currency (SHIPSKU.UNIT_COST is in from-loc currency)
-   O_chrg_from_loc := 0;
-   if NVL(L_total_chrgs_prim, 0) != 0 then
-      if CURRENCY_SQL.CONVERT_BY_LOCATION(O_error_message,
-                                          NULL,
-                                          NULL,
-                                          NULL,
-                                          I_from_loc,
-                                          I_from_loc_type,
-                                          NULL,
-                                          L_total_chrgs_prim,
-                                          O_chrg_from_loc,
-                                          'C',
-                                          NULL,
-                                          NULL) = FALSE then
+   if NOT ((L_from_store_type = 'F' and L_to_store_type != 'F') or
+           (L_from_store_type != 'F' and L_to_store_type = 'F')) then
+
+      if CURRENCY_SQL.GET_CURR_LOC(O_error_message,
+                                   I_from_loc,
+                                   I_from_loc_type,
+                                   NULL,
+                                   L_from_currency) = FALSE then
          return FALSE;
       end if;
+
+      SELECT PACK_IND, PACK_TYPE
+        INTO L_pack_ind, L_pack_type
+        FROM ITEM_MASTER
+       WHERE ITEM = I_item;
+
+      if L_pack_ind = 'Y' and L_pack_type = 'B' then
+         L_buyer_pack := 'Y';
+      end if;
+
+      -- CALC_COMP: value comps on SG / IC transfers are a percentage of TSF_PRICE
+      if I_distro_type = 'T' then
+         open C_TSF_INFO;
+         fetch C_TSF_INFO into L_tsf_type, L_tsf_price;
+         close C_TSF_INFO;
+         L_price_based := (L_tsf_type in ('SG', 'IC') and L_tsf_price is NOT NULL);
+      end if;
+
+      FOR r IN C_COMPS LOOP
+
+         if L_buyer_pack = 'Y' then
+            -- CALC_COMP weights a component by its share of the pack (PCT_IN_PACK);
+            -- CALC_TSF_ALLOC_ITEM_LOC_CHRGS multiplies by the component qty.
+            if r.CALC_BASIS = 'V' then
+               if TRANSFER_COST_SQL.PCT_IN_PACK(O_error_message,
+                                                L_pct_in_pack,
+                                                I_item,
+                                                r.COMP_ITEM,
+                                                I_from_loc) = FALSE then
+                  return FALSE;
+               end if;
+               L_weight := L_pct_in_pack * r.COMP_QTY;
+            else
+               L_weight := r.COMP_QTY;
+            end if;
+         else
+            L_weight := 1;
+         end if;
+
+         if r.CALC_BASIS = 'V' then
+
+            if L_price_based then
+               O_fixed_from := O_fixed_from + L_tsf_price * (r.COMP_RATE / 100) * L_weight;
+            else
+               O_value_pct  := O_value_pct  + (r.COMP_RATE / 100) * L_weight;
+            end if;
+
+         elsif r.CALC_BASIS = 'S' then
+
+            if UP_CHARGE_SQL.CALC_COMP(O_error_message,
+                                       L_est_comp,
+                                       L_cost_basis_comp,
+                                       r.COMP_ID,
+                                       r.COMP_ITEM,
+                                       I_from_loc,
+                                       I_from_loc_type,
+                                       I_to_loc,
+                                       I_to_loc_type,
+                                       I_distro_type,
+                                       I_distro_no,
+                                       CASE WHEN I_distro_type = 'T' THEN I_tsf_seq_no END,
+                                       NULL,   -- shipment    (as ADJUST_SHORTAGE)
+                                       NULL,   -- ship_seq_no (as ADJUST_SHORTAGE)
+                                       NULL,
+                                       'N',
+                                       r.PACK_ITEM) = FALSE then
+               return FALSE;
+            end if;
+
+            L_est_from := NVL(L_est_comp, 0);
+            if L_est_from != 0 and r.COMP_CURRENCY != L_from_currency then
+               -- comp currency -> from-loc currency, rate in force on the ship date, unrounded
+               if CURRENCY_SQL.CONVERT(O_error_message,
+                                       NVL(L_est_comp, 0),
+                                       r.COMP_CURRENCY,
+                                       L_from_currency,
+                                       L_est_from,
+                                       'C',
+                                       I_ship_date,
+                                       NULL,
+                                       NULL,
+                                       NULL,
+                                       'N') = FALSE then
+                  return FALSE;
+               end if;
+            end if;
+
+            O_spec_from := O_spec_from + L_est_from * L_weight;
+
+         else
+            O_error_message := 'Up-charge ' || r.COMP_ID || ' has unsupported calc basis ' ||
+                               NVL(r.CALC_BASIS, '<null>') || '. (' || L_program || ')';
+            return FALSE;
+         end if;
+
+      END LOOP;
    end if;
 
-   O_chrg_from_loc       := NVL(O_chrg_from_loc, 0);
-   LP_chrg_cache(L_key)  := O_chrg_from_loc;
+   LP_spec_cache(L_key)  := O_spec_from;
+   LP_fixed_cache(L_key) := O_fixed_from;
+   LP_pct_cache(L_key)   := O_value_pct;
 
    return TRUE;
 
-END GET_UPCHRG_FROM_LOC;
+EXCEPTION
+   WHEN OTHERS THEN
+      O_error_message := SQL_LIB.CREATE_MSG('PACKAGE_ERROR', SQLERRM, L_program, TO_CHAR(SQLCODE));
+      return FALSE;
+END GET_CHRG_SPLIT;
 ------------------------------------------------------------------------------------------
 
 FUNCTION LOAD_SHIP_COST
@@ -150,7 +358,9 @@ IS
    L_curr_watermark    TIMESTAMP;
    L_rows_loaded       NUMBER := 0;
 
-   L_chrg_from_loc     NUMBER;
+   L_spec_from         NUMBER;
+   L_fixed_from        NUMBER;
+   L_value_pct         NUMBER;
    L_net_unit_cost     NUMBER;
    L_grp_key           VARCHAR2(400);
    L_idx               VARCHAR2(400);
@@ -158,7 +368,7 @@ IS
    UPCHRG_CALC_ERROR       EXCEPTION;
 
    ------------------------------------------------------------------
-   -- Shipment lines at SHIPSKU grain (same filters as before), plus
+   -- One row per SHIPSKU line (shipment / item / SEQ_NO, with SHIP_DATE), plus
    -- the distro attributes the up-charge engine needs. Split into a
    -- TSF branch and an ALLOC branch (UNION ALL), following the same
    -- pattern as STOCK_ORDER_RECONCILE_SQL's C_ITEM cursor, because the
@@ -188,8 +398,10 @@ IS
              W.WH_NAME_SECONDARY             LEGACY_FROM_LOC,
              W.CURRENCY_CODE,
              SUBSTR(DV.DIV_NAME,1,3)         BRAND,
-             SUM(NVL(SK.QTY_EXPECTED,0))          QTY_EXPECTED,
-             AVG(SK.UNIT_COST) UNIT_COST,
+             NVL(SK.QTY_EXPECTED,0)          QTY_EXPECTED,
+             SK.UNIT_COST,
+             SK.SEQ_NO                       SHIP_SEQ_NO,
+             SH.SHIP_DATE,
              SK.DISTRO_TYPE,
              SK.DISTRO_NO,
              (SELECT MIN(TD.TSF_SEQ_NO)
@@ -232,20 +444,6 @@ IS
          --
          AND SK.DISTRO_TYPE   = 'T'
          AND SK.DISTRO_NO     = TH.TSF_NO
-	  GROUP BY SH.SHIPMENT,
-             SH.BOL_NO,
-             NVL(HB.PART_NUMBER, SK.ITEM)    ,
-             SK.ITEM                         ,
-             SH.FROM_LOC,
-             W.WH_NAME_SECONDARY             ,
-             W.CURRENCY_CODE,
-             SUBSTR(DV.DIV_NAME,1,3)         ,
-             SK.DISTRO_TYPE,
-             SK.DISTRO_NO,
-             TH.FROM_LOC                     ,
-             TH.FROM_LOC_TYPE                ,
-             TH.TO_LOC                       ,
-             TH.TO_LOC_TYPE
       UNION ALL
       -------------------------------------------------------------
       -- Branch 2 : Allocations
@@ -258,8 +456,10 @@ IS
              W.WH_NAME_SECONDARY             LEGACY_FROM_LOC,
              W.CURRENCY_CODE,
              SUBSTR(DV.DIV_NAME,1,3)         BRAND,
-             SUM(NVL(SK.QTY_EXPECTED,0))          QTY_EXPECTED,
-             AVG(SK.UNIT_COST)               UNIT_COST,
+             NVL(SK.QTY_EXPECTED,0)          QTY_EXPECTED,
+             SK.UNIT_COST,
+             SK.SEQ_NO                       SHIP_SEQ_NO,
+             SH.SHIP_DATE,
              SK.DISTRO_TYPE,
              SK.DISTRO_NO,
              NULL                            TSF_SEQ_NO,
@@ -308,22 +508,7 @@ IS
          -- (same resolution as STOCK_ORDER_RECONCILE_SQL C_ITEM allocation branch)
          AND AD.TO_LOC        = DECODE(AD.TO_LOC_TYPE, 'W', VW.WH, SH.TO_LOC)
          AND VW.WH(+)         = AD.TO_LOC
-         AND VW.PHYSICAL_WH(+)= SH.TO_LOC
-	GROUP BY SH.SHIPMENT,
-             SH.BOL_NO,
-             NVL(HB.PART_NUMBER, SK.ITEM)    ,
-             SK.ITEM                         ,
-             SH.FROM_LOC,
-             W.WH_NAME_SECONDARY             ,
-             W.CURRENCY_CODE,
-             SUBSTR(DV.DIV_NAME,1,3)         ,
-             SK.DISTRO_TYPE,
-             SK.DISTRO_NO,
-             NULL                            ,
-             AH.WH                           ,
-             'W'                             ,
-             AD.TO_LOC                       ,
-             AD.TO_LOC_TYPE;
+         AND VW.PHYSICAL_WH(+)= SH.TO_LOC;
 
    TYPE T_LINE_TAB IS TABLE OF C_SHIP_LINES%ROWTYPE;
    L_lines             T_LINE_TAB;
@@ -354,7 +539,9 @@ IS
 
 BEGIN
 
-   LP_chrg_cache.DELETE;
+   LP_spec_cache.DELETE;
+   LP_fixed_cache.DELETE;
+   LP_pct_cache.DELETE;
 
    ------------------------------------------------------------------
    -- Set current watermark (always SYSDATE - 60 seconds)
@@ -422,32 +609,38 @@ BEGIN
 
       FOR i IN 1 .. L_lines.COUNT LOOP
 
-         -- Net unit cost = SHIPSKU.UNIT_COST - up-charges (from-loc currency)
+         -- Net unit cost = the cost RMS booked on tran 32 / 38 for this SHIPSKU line:
+         --    (UNIT_COST - specific - price-based value charges) / (1 + value %)
+         -- (see GET_CHRG_SPLIT). Not rounded per line; SHIP_COST is rounded once.
          L_net_unit_cost := NULL;
          if L_lines(i).UNIT_COST is NOT NULL then
-            -- Only call the up-charge engine when the distro resolved to a
-            -- from/to loc pair (TSFHEAD / ALLOC_HEADER+ALLOC_DETAIL found);
-            -- otherwise there is no TSFDETAIL_CHRG / ALLOC_CHRG to strip.
+            L_spec_from  := 0;
+            L_fixed_from := 0;
+            L_value_pct  := 0;
+            -- No from/to pair resolved (TSFHEAD / ALLOC_HEADER+ALLOC_DETAIL not
+            -- found) means there are no charge rows to read.
             if L_lines(i).DISTRO_TYPE in ('T', 'A')
                and L_lines(i).CHRG_FROM_LOC is NOT NULL
                and L_lines(i).CHRG_TO_LOC   is NOT NULL then
-               if GET_UPCHRG_FROM_LOC(O_error_message,
-                                      L_chrg_from_loc,
-                                      L_lines(i).DISTRO_TYPE,
-                                      L_lines(i).DISTRO_NO,
-                                      L_lines(i).TSF_SEQ_NO,
-                                      L_lines(i).RMS_ITEM,
-                                      L_lines(i).CHRG_FROM_LOC,
-                                      L_lines(i).CHRG_FROM_LOC_TYPE,
-                                      L_lines(i).CHRG_TO_LOC,
-                                      L_lines(i).CHRG_TO_LOC_TYPE) = FALSE then
+               if GET_CHRG_SPLIT(O_error_message,
+                                 L_spec_from,
+                                 L_fixed_from,
+                                 L_value_pct,
+                                 L_lines(i).DISTRO_TYPE,
+                                 L_lines(i).DISTRO_NO,
+                                 L_lines(i).TSF_SEQ_NO,
+                                 L_lines(i).SHIP_DATE,
+                                 L_lines(i).RMS_ITEM,
+                                 L_lines(i).CHRG_FROM_LOC,
+                                 L_lines(i).CHRG_FROM_LOC_TYPE,
+                                 L_lines(i).CHRG_TO_LOC,
+                                 L_lines(i).CHRG_TO_LOC_TYPE) = FALSE then
                   RAISE UPCHRG_CALC_ERROR;
                end if;
-            else
-               L_chrg_from_loc := 0;
             end if;
 
-            L_net_unit_cost := ROUND(L_lines(i).UNIT_COST - L_chrg_from_loc, 4);
+            L_net_unit_cost := (L_lines(i).UNIT_COST - L_spec_from - L_fixed_from)
+                               / (1 + L_value_pct);
          end if;
 
          -- Same grouping as the previous GROUP BY
@@ -576,7 +769,9 @@ BEGIN
 
    COMMIT;
 
-   LP_chrg_cache.DELETE;
+   LP_spec_cache.DELETE;
+   LP_fixed_cache.DELETE;
+   LP_pct_cache.DELETE;
 
    RETURN TRUE;
 
@@ -587,7 +782,9 @@ EXCEPTION
          CLOSE C_SHIP_LINES;
       end if;
       ROLLBACK;
-      LP_chrg_cache.DELETE;
+      LP_spec_cache.DELETE;
+      LP_fixed_cache.DELETE;
+      LP_pct_cache.DELETE;
       RETURN FALSE;
 
    WHEN OTHERS THEN
@@ -596,7 +793,9 @@ EXCEPTION
       end if;
 
       ROLLBACK;
-      LP_chrg_cache.DELETE;
+      LP_spec_cache.DELETE;
+      LP_fixed_cache.DELETE;
+      LP_pct_cache.DELETE;
 
       O_error_message :=
          SQL_LIB.CREATE_MSG

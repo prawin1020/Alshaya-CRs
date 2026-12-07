@@ -165,3 +165,131 @@ SELECT cr.currency_code, cr.exchange_type, cr.effective_date, cr.exchange_rate,
                                AND c2.exchange_type = cr.exchange_type
                                AND c2.effective_date <= sh.ship_date)
  ORDER BY cr.currency_code, cr.exchange_type;
+
+
+/* R3. V1 / V2 preview per SHIPSKU line, next to what RMS booked.
+       v1_preview = (UNIT_COST - price-based value charges) / (1 + other value %), the
+                    V1 formula (GET_CHRG_SPLIT) for non-pack lines without specific comps;
+                    packs and lines with specific ('S') comps show NULL here (the package
+                    handles them via CALC_COMP / PCT_IN_PACK).
+       v2_booked  = what V2 reads: tran 32 / 38 at the from-loc, ref_no_1 = distro,
+                    ref_no_2 = shipment, units > 0, first of TRAN_DATA, TRAN_DATA_HISTORY,
+                    IF_TRAN_DATA that has rows.
+       Both should equal booked to 4 dp. Charge rows: transfer-level only (shipment NULL),
+       as ADJUST_SHORTAGE reads them. If a table does not exist, delete its branch in td. */
+WITH ln AS (
+   SELECT sk.shipment, sk.seq_no, sk.item, sk.distro_type, sk.distro_no,
+          NVL(sk.qty_expected, 0) AS qty_expected,
+          sk.unit_cost, sh.ship_date, sh.to_loc AS ship_to_loc,
+          im.pack_ind, im.pack_type,
+          NVL(th.from_loc, ah.wh) AS from_vloc,
+          th.to_loc               AS tsf_to_loc,
+          th.tsf_type,
+          (SELECT MIN(td.tsf_seq_no) FROM tsfdetail td
+            WHERE td.tsf_no = sk.distro_no AND td.item = sk.item)          AS tsf_seq_no,
+          (SELECT MAX(td.tsf_price) KEEP (DENSE_RANK FIRST ORDER BY td.tsf_seq_no)
+             FROM tsfdetail td
+            WHERE td.tsf_no = sk.distro_no AND td.item = sk.item)          AS tsf_price
+     FROM shipsku sk
+     JOIN shipment sh          ON sh.shipment = sk.shipment
+     JOIN item_master im       ON im.item     = sk.item
+     LEFT JOIN tsfhead th      ON sk.distro_type = 'T' AND th.tsf_no   = sk.distro_no
+     LEFT JOIN alloc_header ah ON sk.distro_type = 'A' AND ah.alloc_no = sk.distro_no
+                              AND ah.item = sk.item
+    WHERE sk.shipment = &shipment_no
+),
+chg AS (
+   SELECT l.seq_no, t.comp_id, e.calc_basis, t.comp_rate, t.comp_currency
+     FROM ln l
+     JOIN tsfdetail_chrg t
+       ON l.distro_type  = 'T'
+      AND t.tsf_no       = l.distro_no
+      AND t.tsf_seq_no   = l.tsf_seq_no
+      AND t.from_loc     = l.from_vloc
+      AND t.to_loc       = l.tsf_to_loc
+      AND t.item         = l.item
+      AND t.pack_item   IS NULL
+      AND t.shipment    IS NULL
+     JOIN elc_comp e ON e.comp_id = t.comp_id AND e.up_chrg_type IN ('P', 'E')
+   UNION ALL
+   SELECT l.seq_no, a.comp_id, e.calc_basis, a.comp_rate, a.comp_currency
+     FROM ln l
+     JOIN alloc_chrg a
+       ON l.distro_type  = 'A'
+      AND a.alloc_no     = l.distro_no
+      AND a.item         = l.item
+      AND a.pack_item   IS NULL
+      AND (   a.to_loc = l.ship_to_loc
+           OR a.to_loc IN (SELECT w.wh FROM wh w WHERE w.physical_wh = l.ship_to_loc
+                                                   AND w.wh != w.physical_wh))
+     JOIN elc_comp e ON e.comp_id = a.comp_id AND e.up_chrg_type IN ('P', 'E')
+),
+split AS (
+   SELECT l.seq_no,
+          LISTAGG(c.comp_id || ' ' || c.calc_basis || ' ' || c.comp_rate || ' ' || c.comp_currency, ', ')
+             WITHIN GROUP (ORDER BY c.comp_id)                                AS comps,
+          SUM(CASE WHEN c.calc_basis = 'V' AND l.tsf_type IN ('SG', 'IC') AND l.tsf_price IS NOT NULL
+                   THEN l.tsf_price * c.comp_rate / 100 END)                  AS fixed_chrg,
+          SUM(CASE WHEN c.calc_basis = 'V' AND NOT (l.tsf_type IN ('SG', 'IC') AND l.tsf_price IS NOT NULL)
+                   THEN c.comp_rate / 100 END)                                AS value_pct,
+          COUNT(CASE WHEN c.calc_basis != 'V' THEN 1 END)                     AS spec_comps
+     FROM ln l
+     LEFT JOIN chg c ON c.seq_no = l.seq_no
+    GROUP BY l.seq_no
+),
+td AS (
+   SELECT 1 AS prio, t.item, t.ref_pack_no, t.location, t.tran_date, t.tran_code, t.units, t.total_cost, t.ref_no_1, t.ref_no_2 FROM tran_data t
+    WHERE t.ref_no_2 = &shipment_no AND t.tran_code IN (32, 38) AND t.units > 0
+   UNION ALL
+   SELECT 2, t.item, t.ref_pack_no, t.location, t.tran_date, t.tran_code, t.units, t.total_cost, t.ref_no_1, t.ref_no_2 FROM tran_data_history t
+    WHERE t.ref_no_2 = &shipment_no AND t.tran_code IN (32, 38) AND t.units > 0
+      AND t.tran_date BETWEEN (SELECT TRUNC(ship_date) - 1 FROM shipment WHERE shipment = &shipment_no)
+                          AND (SELECT TRUNC(ship_date) + 7 FROM shipment WHERE shipment = &shipment_no)
+   UNION ALL
+   SELECT 3, t.item, t.ref_pack_no, t.location, t.tran_date, t.tran_code, t.units, t.total_cost, t.ref_no_1, t.ref_no_2 FROM if_tran_data t
+    WHERE t.ref_no_2 = &shipment_no AND t.tran_code IN (32, 38) AND t.units > 0
+),
+bk AS (
+   SELECT l.seq_no, d.prio,
+          SUM(d.total_cost)                                         AS total_cost,
+          SUM(d.units / NVL(v.qty, 1)) / COUNT(DISTINCT d.item)      AS ship_units
+     FROM ln l
+     JOIN td d
+       ON d.location = l.from_vloc
+      AND d.ref_no_1 = l.distro_no
+      AND (   (d.item = l.item AND d.ref_pack_no IS NULL)
+           OR  d.ref_pack_no = l.item)
+     LEFT JOIN v_packsku_qty v ON v.pack_no = d.ref_pack_no AND v.item = d.item
+    GROUP BY l.seq_no, d.prio
+),
+bk1 AS (
+   SELECT seq_no,
+          MIN(prio)                                                            AS prio,
+          MAX(total_cost / NULLIF(ship_units, 0)) KEEP (DENSE_RANK FIRST ORDER BY prio) AS v2_booked
+     FROM bk
+    GROUP BY seq_no
+)
+SELECT l.seq_no, l.item, l.pack_ind, l.pack_type, l.distro_type, l.distro_no, l.tsf_seq_no,
+       l.from_vloc, l.ship_date, l.tsf_type, l.tsf_price, l.qty_expected, l.unit_cost,
+       s.comps, s.fixed_chrg, s.value_pct, s.spec_comps,
+       CASE WHEN l.pack_ind = 'N' AND s.spec_comps = 0 AND l.unit_cost IS NOT NULL
+            THEN ROUND((l.unit_cost - NVL(s.fixed_chrg, 0)) / (1 + NVL(s.value_pct, 0)), 4)
+       END                                                                    AS v1_preview,
+       DECODE(b.prio, 1, 'TRAN_DATA', 2, 'TRAN_DATA_HISTORY', 3, 'IF_TRAN_DATA') AS v2_source,
+       ROUND(b.v2_booked, 4)                                                  AS v2_booked,
+       ROUND((l.unit_cost - NVL(s.fixed_chrg, 0)) / (1 + NVL(s.value_pct, 0)) - b.v2_booked, 4)
+                                                                              AS v1_minus_booked
+  FROM ln l
+  JOIN split s   ON s.seq_no = l.seq_no
+  LEFT JOIN bk1 b ON b.seq_no = l.seq_no
+ ORDER BY l.item, l.seq_no;
+
+
+/* R4. Cost decimals of the from-loc and primary currencies (CONVERT rounds to these
+       unless called with rounding 'N'). */
+SELECT c.currency_code, c.currency_cost_dec, c.currency_rtl_dec
+  FROM currencies c
+ WHERE c.currency_code IN (
+          (SELECT w.currency_code FROM wh w, shipment sh
+            WHERE sh.shipment = &shipment_no AND w.wh = sh.from_loc),
+          (SELECT so.currency_code FROM system_options so));
