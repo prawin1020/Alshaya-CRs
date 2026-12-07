@@ -55,8 +55,11 @@ create or replace PACKAGE BODY ALS_INT_CI_SHIP_COST_PKG AS
 --       are charged on the from-loc's CURRENT WAC, not the cost at ship time.
 --   GET_UPCHRG_FROM_LOC is replaced by GET_CHRG_SPLIT, which applies CALC_COMP's
 --   rules in the from-loc currency without rounding:
---     price-based value charges (SG / IC) = TSF_PRICE * rate
---     other value charges                 = rate * booked cost (solved for)
+--     price-based value charges (SG / IC) = TSF_PRICE * rate   (only when TSF_PRICE is set)
+--     other value charges                 = rate * booked cost (solved for); booked cost
+--                                           is the WAC at the point of shipment, so this
+--                                           covers SG / IC lines with no TSF_PRICE and a
+--                                           transfer shipped over several shipments
 --     specific charges                    = UP_CHARGE_SQL.CALC_COMP, comp currency
 --                                           -> from-loc currency at SHIP DATE rate
 --     booked cost = (UNIT_COST - specific - price-based) / (1 + sum of other rates)

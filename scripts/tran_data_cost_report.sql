@@ -171,10 +171,15 @@ SELECT cr.currency_code, cr.exchange_type, cr.effective_date, cr.exchange_rate,
        v1_preview = (UNIT_COST - price-based value charges) / (1 + other value %), the
                     V1 formula (GET_CHRG_SPLIT) for non-pack lines without specific comps;
                     packs and lines with specific ('S') comps show NULL here (the package
-                    handles them via CALC_COMP / PCT_IN_PACK).
+                    handles them via CALC_COMP / PCT_IN_PACK). Price-based only when the
+                    transfer is SG / IC AND TSF_PRICE is set; otherwise value charges are
+                    a % of the WAC at ship time.
        v2_booked  = what V2 reads: tran 32 / 38 at the from-loc, ref_no_1 = distro,
-                    ref_no_2 = shipment, units > 0, first of TRAN_DATA, TRAN_DATA_HISTORY,
-                    IF_TRAN_DATA that has rows.
+                    ref_no_2 = shipment, units > 0, from the first of TRAN_DATA,
+                    IF_TRAN_DATA, TRAN_DATA_HISTORY that has rows, EARLIEST row per
+                    item / component (one row per carton; cost does not vary), pack =
+                    SUM(component unit cost * qty in pack).
+       v2_rows    = rows found in that table (cartons x components) - for information.
        Both should equal booked to 4 dp. Charge rows: transfer-level only (shipment NULL),
        as ADJUST_SHORTAGE reads them. If a table does not exist, delete its branch in td. */
 WITH ln AS (
@@ -238,21 +243,25 @@ split AS (
     GROUP BY l.seq_no
 ),
 td AS (
-   SELECT 1 AS prio, t.item, t.ref_pack_no, t.location, t.tran_date, t.tran_code, t.units, t.total_cost, t.ref_no_1, t.ref_no_2 FROM tran_data t
+   SELECT 1 AS prio, t.rowid AS rid, t.item, t.ref_pack_no, t.location, t.tran_date, t.tran_code, t.units, t.total_cost, t.ref_no_1, t.ref_no_2 FROM tran_data t
     WHERE t.ref_no_2 = &shipment_no AND t.tran_code IN (32, 38) AND t.units > 0
    UNION ALL
-   SELECT 2, t.item, t.ref_pack_no, t.location, t.tran_date, t.tran_code, t.units, t.total_cost, t.ref_no_1, t.ref_no_2 FROM tran_data_history t
+   SELECT 2, t.rowid, t.item, t.ref_pack_no, t.location, t.tran_date, t.tran_code, t.units, t.total_cost, t.ref_no_1, t.ref_no_2 FROM if_tran_data t
+    WHERE t.ref_no_2 = &shipment_no AND t.tran_code IN (32, 38) AND t.units > 0
+   UNION ALL
+   SELECT 3, t.rowid, t.item, t.ref_pack_no, t.location, t.tran_date, t.tran_code, t.units, t.total_cost, t.ref_no_1, t.ref_no_2 FROM tran_data_history t
     WHERE t.ref_no_2 = &shipment_no AND t.tran_code IN (32, 38) AND t.units > 0
       AND t.tran_date BETWEEN (SELECT TRUNC(ship_date) - 1 FROM shipment WHERE shipment = &shipment_no)
                           AND (SELECT TRUNC(ship_date) + 7 FROM shipment WHERE shipment = &shipment_no)
-   UNION ALL
-   SELECT 3, t.item, t.ref_pack_no, t.location, t.tran_date, t.tran_code, t.units, t.total_cost, t.ref_no_1, t.ref_no_2 FROM if_tran_data t
-    WHERE t.ref_no_2 = &shipment_no AND t.tran_code IN (32, 38) AND t.units > 0
 ),
-bk AS (
-   SELECT l.seq_no, d.prio,
-          SUM(d.total_cost)                                         AS total_cost,
-          SUM(d.units / NVL(v.qty, 1)) / COUNT(DISTINCT d.item)      AS ship_units
+-- rows of each SHIPSKU line, per source table; earliest row per item / component
+bk_rows AS (
+   SELECT l.seq_no, d.prio, d.item,
+          d.total_cost / d.units AS unit_cost,
+          NVL(v.qty, 1)          AS comp_qty,
+          COUNT(*) OVER (PARTITION BY l.seq_no, d.prio) AS rows_in_src,
+          ROW_NUMBER() OVER (PARTITION BY l.seq_no, d.prio, d.item
+                             ORDER BY d.tran_date, d.rid) AS rn
      FROM ln l
      JOIN td d
        ON d.location = l.from_vloc
@@ -260,12 +269,22 @@ bk AS (
       AND (   (d.item = l.item AND d.ref_pack_no IS NULL)
            OR  d.ref_pack_no = l.item)
      LEFT JOIN v_packsku_qty v ON v.pack_no = d.ref_pack_no AND v.item = d.item
-    GROUP BY l.seq_no, d.prio
+),
+bk AS (
+   SELECT b.seq_no, b.prio,
+          SUM(b.unit_cost * b.comp_qty) AS booked,
+          MAX(b.rows_in_src)            AS rows_in_src,
+          COUNT(*)                      AS comps_found
+     FROM bk_rows b
+    WHERE b.rn = 1
+    GROUP BY b.seq_no, b.prio
 ),
 bk1 AS (
    SELECT seq_no,
-          MIN(prio)                                                            AS prio,
-          MAX(total_cost / NULLIF(ship_units, 0)) KEEP (DENSE_RANK FIRST ORDER BY prio) AS v2_booked
+          MIN(prio)                                                AS prio,
+          MAX(booked)      KEEP (DENSE_RANK FIRST ORDER BY prio)   AS v2_booked,
+          MAX(rows_in_src) KEEP (DENSE_RANK FIRST ORDER BY prio)   AS v2_rows,
+          MAX(comps_found) KEEP (DENSE_RANK FIRST ORDER BY prio)   AS v2_comps
      FROM bk
     GROUP BY seq_no
 )
@@ -275,7 +294,9 @@ SELECT l.seq_no, l.item, l.pack_ind, l.pack_type, l.distro_type, l.distro_no, l.
        CASE WHEN l.pack_ind = 'N' AND s.spec_comps = 0 AND l.unit_cost IS NOT NULL
             THEN ROUND((l.unit_cost - NVL(s.fixed_chrg, 0)) / (1 + NVL(s.value_pct, 0)), 4)
        END                                                                    AS v1_preview,
-       DECODE(b.prio, 1, 'TRAN_DATA', 2, 'TRAN_DATA_HISTORY', 3, 'IF_TRAN_DATA') AS v2_source,
+       DECODE(b.prio, 1, 'TRAN_DATA', 2, 'IF_TRAN_DATA', 3, 'TRAN_DATA_HISTORY') AS v2_source,
+       b.v2_rows,
+       b.v2_comps,
        ROUND(b.v2_booked, 4)                                                  AS v2_booked,
        ROUND((l.unit_cost - NVL(s.fixed_chrg, 0)) / (1 + NVL(s.value_pct, 0)) - b.v2_booked, 4)
                                                                               AS v1_minus_booked

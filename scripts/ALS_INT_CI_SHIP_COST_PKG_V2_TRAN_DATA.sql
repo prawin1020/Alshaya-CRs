@@ -55,8 +55,11 @@ create or replace PACKAGE BODY ALS_INT_CI_SHIP_COST_PKG AS
 --       are charged on the from-loc's CURRENT WAC, not the cost at ship time.
 --   GET_UPCHRG_FROM_LOC is replaced by GET_CHRG_SPLIT, which applies CALC_COMP's
 --   rules in the from-loc currency without rounding:
---     price-based value charges (SG / IC) = TSF_PRICE * rate
---     other value charges                 = rate * booked cost (solved for)
+--     price-based value charges (SG / IC) = TSF_PRICE * rate   (only when TSF_PRICE is set)
+--     other value charges                 = rate * booked cost (solved for); booked cost
+--                                           is the WAC at the point of shipment, so this
+--                                           covers SG / IC lines with no TSF_PRICE and a
+--                                           transfer shipped over several shipments
 --     specific charges                    = UP_CHARGE_SQL.CALC_COMP, comp currency
 --                                           -> from-loc currency at SHIP DATE rate
 --     booked cost = (UNIT_COST - specific - price-based) / (1 + sum of other rates)
@@ -66,17 +69,21 @@ create or replace PACKAGE BODY ALS_INT_CI_SHIP_COST_PKG AS
 -- 07-Dec-2026  V2 - SHIP_COST read from the 32 / 38 postings themselves (TRAN_DATA).
 --
 --   Same package as V1 (deploy ONE of the two). Each SHIPSKU line first looks up what
---   RMS actually posted, in this order, stopping at the first table that has rows:
+--   RMS actually posted, in this order, reading the next table ONLY when nothing is
+--   found in the previous one (postings normally sit in TRAN_DATA):
 --      TRAN_DATA          - current day, before the daily purge
---      TRAN_DATA_HISTORY  - production after the purge
---      IF_TRAN_DATA       - lower environments
---   (Postings can sit in more than one of these, so they are never added together.)
+--      IF_TRAN_DATA       - interface copy (lower environments)
+--      TRAN_DATA_HISTORY  - last fallback (production after the purge)
 --   Match: tran_code 32 / 38, location = charge from-loc (virtual WH), ref_no_1 =
 --   distro, ref_no_2 = shipment, units > 0, tran_date ship_date - 1 .. ship_date + 7,
 --   and item = SHIPSKU item (no ref_pack_no) or ref_pack_no = SHIPSKU item (packs are
 --   posted per component).
---      booked unit cost = SUM(total_cost) / pack-or-item units
---      pack units       = SUM(component units / V_PACKSKU_QTY.qty) / no. of components
+--   There can be many rows per item (one per carton, no carton reference, units vary;
+--   cost does not), so the cost is taken from the EARLIEST row per item / component
+--   (tran_date, then insertion order), never summed across rows:
+--      item  : total_cost / units of the earliest row
+--      pack  : SUM over components of (earliest row total_cost / units) * qty in pack;
+--              used only if every component of the pack (V_PACKSKU_QTY) is found.
 --   If nothing is found the line falls back to the V1 calculation (GET_CHRG_SPLIT).
 --   A table that does not exist in the schema (ORA-00942) is skipped.
 --   TRAN_DATA_HISTORY is large: the lookup needs tran_date partition pruning or an
@@ -373,7 +380,8 @@ LP_booked_cache  T_CHRG_CACHE;
 ------------------------------------------------------------------------------------------
 -- Function : GET_BOOKED_COST
 -- Purpose  : Unit cost (from-loc currency) RMS posted on tran 32 / 38 for a shipment /
---            distro / item, read from TRAN_DATA, else TRAN_DATA_HISTORY, else IF_TRAN_DATA.
+--            distro / item, read from TRAN_DATA, else IF_TRAN_DATA, else TRAN_DATA_HISTORY,
+--            from the earliest posting per item / component (see change history).
 --            O_unit_cost is NULL when no posting is found. Dynamic SQL so the package
 --            compiles in schemas where one of the tables is absent or not granted.
 ------------------------------------------------------------------------------------------
@@ -391,12 +399,13 @@ RETURN BOOLEAN
 IS
    L_program     VARCHAR2(100) := 'ALS_INT_CI_SHIP_COST_PKG.GET_BOOKED_COST';
    L_key         VARCHAR2(400);
-   L_total_cost  NUMBER;
-   L_units       NUMBER;
+   L_cost        NUMBER;
+   L_found_comps NUMBER;
+   L_need_comps  NUMBER;
    L_sql         VARCHAR2(2000);
 
    TYPE T_TAB_LIST IS TABLE OF VARCHAR2(30);
-   L_tables      T_TAB_LIST := T_TAB_LIST('TRAN_DATA', 'TRAN_DATA_HISTORY', 'IF_TRAN_DATA');
+   L_tables      T_TAB_LIST := T_TAB_LIST('TRAN_DATA', 'IF_TRAN_DATA', 'TRAN_DATA_HISTORY');
 
    TABLE_NOT_FOUND  EXCEPTION;
    PRAGMA EXCEPTION_INIT(TABLE_NOT_FOUND, -942);
@@ -410,25 +419,35 @@ BEGIN
 
    O_unit_cost := NULL;
 
+   -- Components expected for a pack (1 for a non-pack item)
+   SELECT GREATEST(COUNT(*), 1)
+     INTO L_need_comps
+     FROM V_PACKSKU_QTY
+    WHERE PACK_NO = I_item;
+
    FOR t IN 1 .. L_tables.COUNT LOOP
-      -- Packs are posted per component (REF_PACK_NO = pack): pack units are the component
-      -- units / component qty in the pack, averaged over the components.
-      L_sql := 'SELECT SUM(TD.TOTAL_COST), ' ||
-               '       SUM(TD.UNITS / NVL(V.QTY, 1)) / COUNT(DISTINCT TD.ITEM) ' ||
-               '  FROM ' || L_tables(t) || ' TD, V_PACKSKU_QTY V ' ||
-               ' WHERE TD.TRAN_CODE IN (32, 38) ' ||
-               '   AND TD.LOCATION  = :loc ' ||
-               '   AND TD.REF_NO_1  = :distro ' ||
-               '   AND TD.REF_NO_2  = :shipment ' ||
-               '   AND TD.UNITS     > 0 ' ||
-               '   AND TD.TRAN_DATE BETWEEN :d_from AND :d_to ' ||
-               '   AND (   (TD.ITEM = :item AND TD.REF_PACK_NO IS NULL) ' ||
-               '        OR TD.REF_PACK_NO = :pack) ' ||
-               '   AND V.PACK_NO(+) = TD.REF_PACK_NO ' ||
-               '   AND V.ITEM(+)    = TD.ITEM';
+      -- Earliest row per item / component; packs are posted per component with
+      -- REF_PACK_NO = pack, so the pack cost is SUM(component unit cost * qty in pack).
+      L_sql := 'SELECT SUM(X.UNIT_COST * X.COMP_QTY), COUNT(*) ' ||
+               '  FROM (SELECT TD.TOTAL_COST / TD.UNITS UNIT_COST, ' ||
+               '               NVL(V.QTY, 1)            COMP_QTY, ' ||
+               '               ROW_NUMBER() OVER (PARTITION BY TD.ITEM ' ||
+               '                                  ORDER BY TD.TRAN_DATE, TD.ROWID) RN ' ||
+               '          FROM ' || L_tables(t) || ' TD, V_PACKSKU_QTY V ' ||
+               '         WHERE TD.TRAN_CODE IN (32, 38) ' ||
+               '           AND TD.LOCATION  = :loc ' ||
+               '           AND TD.REF_NO_1  = :distro ' ||
+               '           AND TD.REF_NO_2  = :shipment ' ||
+               '           AND TD.UNITS     > 0 ' ||
+               '           AND TD.TRAN_DATE BETWEEN :d_from AND :d_to ' ||
+               '           AND (   (TD.ITEM = :item AND TD.REF_PACK_NO IS NULL) ' ||
+               '                OR TD.REF_PACK_NO = :pack) ' ||
+               '           AND V.PACK_NO(+) = TD.REF_PACK_NO ' ||
+               '           AND V.ITEM(+)    = TD.ITEM) X ' ||
+               ' WHERE X.RN = 1';
       BEGIN
          EXECUTE IMMEDIATE L_sql
-            INTO L_total_cost, L_units
+            INTO L_cost, L_found_comps
             USING I_from_loc,
                   I_distro_no,
                   I_shipment,
@@ -438,12 +457,13 @@ BEGIN
                   I_item;
       EXCEPTION
          WHEN TABLE_NOT_FOUND THEN
-            L_total_cost := NULL;
-            L_units      := NULL;
+            L_cost        := NULL;
+            L_found_comps := 0;
       END;
 
-      if L_total_cost is NOT NULL and NVL(L_units, 0) > 0 then
-         O_unit_cost := L_total_cost / L_units;
+      -- Found only if every component of a pack is posted in this table
+      if L_cost is NOT NULL and L_found_comps = L_need_comps then
+         O_unit_cost := L_cost;
          EXIT;
       end if;
    END LOOP;
