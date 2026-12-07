@@ -79,12 +79,14 @@ create or replace PACKAGE BODY ALS_INT_CI_SHIP_COST_PKG AS
 --   and item = SHIPSKU item (no ref_pack_no) or ref_pack_no = SHIPSKU item (packs are
 --   posted per component).
 --   There can be many rows per item (one per carton, no carton reference, units vary;
---   cost does not), so the cost is taken from the EARLIEST row per item / component
---   (TRAN_DATA_TIMESTAMP, same column name in all three tables; ROWID only breaks an
---   exact tie), never summed across rows:
---      item  : total_cost / units of the earliest row
---      pack  : SUM over components of (earliest row total_cost / units) * qty in pack;
+--   unit cost does not). TOTAL_COST is rounded to the currency decimals on EACH carton
+--   row, so one carton alone can be off in the 4th decimal (e.g. 396.05 / 10 = 39.6050
+--   vs 871.30 / 22 = 39.6045). The unit cost is therefore taken over all carton rows of
+--   the shipment / distro / item in the table used (rows are never added across tables):
+--      item  : SUM(total_cost) / SUM(units)
+--      pack  : SUM over components of (SUM(total_cost) / SUM(units)) * qty in pack;
 --              used only if every component of the pack (V_PACKSKU_QTY) is found.
+--   Not rounded per line; SHIP_COST is rounded to 4 decimals once.
 --   If nothing is found the line falls back to the V1 calculation (GET_CHRG_SPLIT).
 --   A table that does not exist in the schema (ORA-00942) is skipped.
 --   TRAN_DATA_HISTORY is large: the lookup needs tran_date partition pruning or an
@@ -380,7 +382,7 @@ END GET_CHRG_SPLIT;
 -- Function : GET_BOOKED_COST
 -- Purpose  : Unit cost (from-loc currency) RMS posted on tran 32 / 38 for a shipment /
 --            distro / item, read from TRAN_DATA, else IF_TRAN_DATA, else TRAN_DATA_HISTORY,
---            from the earliest posting per item / component (see change history).
+--            over all carton rows per item / component (see change history).
 --            O_unit_cost is NULL when no posting is found. Dynamic SQL so the package
 --            compiles in schemas where one of the tables is absent or not granted.
 ------------------------------------------------------------------------------------------
@@ -425,13 +427,11 @@ BEGIN
     WHERE PACK_NO = I_item;
 
    FOR t IN 1 .. L_tables.COUNT LOOP
-      -- Earliest row per item / component; packs are posted per component with
-      -- REF_PACK_NO = pack, so the pack cost is SUM(component unit cost * qty in pack).
+      -- Unit cost per item / component over all its carton rows; packs are posted per
+      -- component with REF_PACK_NO = pack, so pack cost = SUM(component cost * qty in pack).
       L_sql := 'SELECT SUM(X.UNIT_COST * X.COMP_QTY), COUNT(*) ' ||
-               '  FROM (SELECT TD.TOTAL_COST / TD.UNITS UNIT_COST, ' ||
-               '               NVL(V.QTY, 1)            COMP_QTY, ' ||
-               '               ROW_NUMBER() OVER (PARTITION BY TD.ITEM ' ||
-               '                                  ORDER BY TD.TRAN_DATA_TIMESTAMP, TD.ROWID) RN ' ||
+               '  FROM (SELECT SUM(TD.TOTAL_COST) / SUM(TD.UNITS) UNIT_COST, ' ||
+               '               MAX(NVL(V.QTY, 1))                COMP_QTY ' ||
                '          FROM ' || L_tables(t) || ' TD, V_PACKSKU_QTY V ' ||
                '         WHERE TD.TRAN_CODE IN (32, 38) ' ||
                '           AND TD.LOCATION  = :loc ' ||
@@ -442,8 +442,8 @@ BEGIN
                '           AND (   (TD.ITEM = :item AND TD.REF_PACK_NO IS NULL) ' ||
                '                OR TD.REF_PACK_NO = :pack) ' ||
                '           AND V.PACK_NO(+) = TD.REF_PACK_NO ' ||
-               '           AND V.ITEM(+)    = TD.ITEM) X ' ||
-               ' WHERE X.RN = 1';
+               '           AND V.ITEM(+)    = TD.ITEM ' ||
+               '         GROUP BY TD.ITEM) X';
       BEGIN
          EXECUTE IMMEDIATE L_sql
             INTO L_cost, L_found_comps
