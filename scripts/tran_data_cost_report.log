@@ -1,0 +1,276 @@
+old:WITH ship AS ( 
+   SELECT sk.shipment, 
+          sk.item, 
+          sk.distro_type, 
+          sk.distro_no, 
+          SUM(NVL(sk.qty_expected, 0))   AS qty_expected, 
+          AVG(sk.unit_cost)              AS shipsku_unit_cost, 
+          MAX(NVL(th.from_loc, ah.wh))   AS from_vloc, 
+          MAX(sh.ship_date)              AS ship_date, 
+          MAX(im.pack_ind)               AS pack_ind 
+     FROM shipsku sk 
+     JOIN shipment sh          ON sh.shipment = sk.shipment 
+     JOIN item_master im       ON im.item     = sk.item 
+     LEFT JOIN tsfhead th      ON sk.distro_type = 'T' AND th.tsf_no   = sk.distro_no 
+     LEFT JOIN alloc_header ah ON sk.distro_type = 'A' AND ah.alloc_no = sk.distro_no 
+    WHERE sk.shipment = &shipment_no 
+    GROUP BY sk.shipment, sk.item, sk.distro_type, sk.distro_no 
+), 
+items AS ( 
+   SELECT item FROM ship 
+   UNION 
+   SELECT vpq.item FROM v_packsku_qty vpq WHERE vpq.pack_no IN (SELECT item FROM ship) 
+), 
+win AS ( 
+   SELECT MIN(ship_date) - 1 AS d_from, MAX(ship_date) + 30 AS d_to FROM ship 
+), 
+tran AS ( 
+   SELECT 'TRAN_DATA' AS src, t.item, t.ref_pack_no, t.location, t.loc_type, t.tran_date, 
+          t.tran_code, t.units, t.total_cost, t.ref_no_1, t.ref_no_2 
+     FROM tran_data t, win 
+    WHERE t.tran_code IN (28, 29, 30, 32, 37, 38) 
+      AND t.item IN (SELECT item FROM items) 
+      AND t.tran_date BETWEEN win.d_from AND win.d_to 
+   UNION ALL 
+   SELECT 'IF_TRAN_DATA', t.item, t.ref_pack_no, t.location, t.loc_type, t.tran_date, 
+          t.tran_code, t.units, t.total_cost, t.ref_no_1, t.ref_no_2 
+     FROM if_tran_data t, win 
+    WHERE t.tran_code IN (28, 29, 30, 32, 37, 38) 
+      AND t.item IN (SELECT item FROM items) 
+      AND t.tran_date BETWEEN win.d_from AND win.d_to 
+   UNION ALL 
+   SELECT 'TRAN_DATA_HISTORY', t.item, t.ref_pack_no, t.location, t.loc_type, t.tran_date, 
+          t.tran_code, t.units, t.total_cost, t.ref_no_1, t.ref_no_2 
+     FROM tran_data_history t, win 
+    WHERE t.tran_code IN (28, 29, 30, 32, 37, 38) 
+      AND t.item IN (SELECT item FROM items) 
+      AND t.tran_date BETWEEN win.d_from AND win.d_to 
+), 
+
+comp AS ( 
+   SELECT s.item          AS ship_item, 
+          s.distro_no, 
+          t.src, 
+          t.tran_code, 
+          t.location, 
+          t.ref_no_2, 
+          t.item          AS comp_item, 
+          MIN(t.tran_date) AS tran_date, 
+          SUM(t.units)      AS units, 
+          SUM(t.total_cost) AS total_cost, 
+          NVL(MAX(vpq.qty), 1) AS comp_qty 
+     FROM ship s 
+     JOIN tran t 
+       ON t.ref_no_1 = s.distro_no 
+      AND (   (t.ref_pack_no IS NULL AND t.item = s.item) 
+           OR  t.ref_pack_no = s.item) 
+     LEFT JOIN v_packsku_qty vpq 
+       ON vpq.pack_no = t.ref_pack_no 
+      AND vpq.item    = t.item 
+    GROUP BY s.item, s.distro_no, t.src, t.tran_code, t.location, t.ref_no_2, t.item 
+), 
+
+booked AS ( 
+   SELECT ship_item, distro_no, src, tran_code, location, ref_no_2, 
+          MIN(tran_date)                 AS tran_date, 
+          COUNT(*)                       AS components, 
+          MAX(units / comp_qty)          AS ship_units, 
+          MIN(units / comp_qty)          AS ship_units_min, 
+          SUM(total_cost)                AS total_cost 
+     FROM comp 
+    GROUP BY ship_item, distro_no, src, tran_code, location, ref_no_2 
+) 
+SELECT s.item, 
+       s.pack_ind, 
+       s.distro_type, 
+       s.distro_no, 
+       s.from_vloc, 
+       s.ship_date, 
+       s.qty_expected, 
+       s.shipsku_unit_cost, 
+       (SELECT MAX(c.ship_cost) 
+          FROM als_int_ci_ship_cost c 
+         WHERE c.shipment_no = s.shipment 
+           AND c.item IN (s.item, (SELECT MAX(hb.part_number) FROM als_int_hb_attribs hb 
+                                    WHERE hb.rms_item_id = s.item)))            AS our_ship_cost, 
+       b.src, 
+       b.tran_code, 
+       b.location, 
+       b.ref_no_2, 
+       b.tran_date, 
+       b.components, 
+       b.ship_units, 
+       CASE WHEN b.ship_units != b.ship_units_min THEN 'UNEVEN PACK COMPONENTS' END AS pack_check, 
+       b.total_cost, 
+       ROUND(b.total_cost / NULLIF(b.ship_units, 0), 4)                          AS booked_unit_cost, 
+       ROUND(s.shipsku_unit_cost - b.total_cost / NULLIF(b.ship_units, 0), 4)    AS shipsku_minus_booked 
+  FROM ship s 
+  LEFT JOIN booked b 
+    ON b.ship_item = s.item 
+   AND b.distro_no = s.distro_no 
+ ORDER BY s.item, s.distro_no, b.tran_code, b.location, b.src 
+new:WITH ship AS ( 
+   SELECT sk.shipment, 
+          sk.item, 
+          sk.distro_type, 
+          sk.distro_no, 
+          SUM(NVL(sk.qty_expected, 0))   AS qty_expected, 
+          AVG(sk.unit_cost)              AS shipsku_unit_cost, 
+          MAX(NVL(th.from_loc, ah.wh))   AS from_vloc, 
+          MAX(sh.ship_date)              AS ship_date, 
+          MAX(im.pack_ind)               AS pack_ind 
+     FROM shipsku sk 
+     JOIN shipment sh          ON sh.shipment = sk.shipment 
+     JOIN item_master im       ON im.item     = sk.item 
+     LEFT JOIN tsfhead th      ON sk.distro_type = 'T' AND th.tsf_no   = sk.distro_no 
+     LEFT JOIN alloc_header ah ON sk.distro_type = 'A' AND ah.alloc_no = sk.distro_no 
+    WHERE sk.shipment = 593593 
+    GROUP BY sk.shipment, sk.item, sk.distro_type, sk.distro_no 
+), 
+items AS ( 
+   SELECT item FROM ship 
+   UNION 
+   SELECT vpq.item FROM v_packsku_qty vpq WHERE vpq.pack_no IN (SELECT item FROM ship) 
+), 
+win AS ( 
+   SELECT MIN(ship_date) - 1 AS d_from, MAX(ship_date) + 30 AS d_to FROM ship 
+), 
+tran AS ( 
+   SELECT 'TRAN_DATA' AS src, t.item, t.ref_pack_no, t.location, t.loc_type, t.tran_date, 
+          t.tran_code, t.units, t.total_cost, t.ref_no_1, t.ref_no_2 
+     FROM tran_data t, win 
+    WHERE t.tran_code IN (28, 29, 30, 32, 37, 38) 
+      AND t.item IN (SELECT item FROM items) 
+      AND t.tran_date BETWEEN win.d_from AND win.d_to 
+   UNION ALL 
+   SELECT 'IF_TRAN_DATA', t.item, t.ref_pack_no, t.location, t.loc_type, t.tran_date, 
+          t.tran_code, t.units, t.total_cost, t.ref_no_1, t.ref_no_2 
+     FROM if_tran_data t, win 
+    WHERE t.tran_code IN (28, 29, 30, 32, 37, 38) 
+      AND t.item IN (SELECT item FROM items) 
+      AND t.tran_date BETWEEN win.d_from AND win.d_to 
+   UNION ALL 
+   SELECT 'TRAN_DATA_HISTORY', t.item, t.ref_pack_no, t.location, t.loc_type, t.tran_date, 
+          t.tran_code, t.units, t.total_cost, t.ref_no_1, t.ref_no_2 
+     FROM tran_data_history t, win 
+    WHERE t.tran_code IN (28, 29, 30, 32, 37, 38) 
+      AND t.item IN (SELECT item FROM items) 
+      AND t.tran_date BETWEEN win.d_from AND win.d_to 
+), 
+
+comp AS ( 
+   SELECT s.item          AS ship_item, 
+          s.distro_no, 
+          t.src, 
+          t.tran_code, 
+          t.location, 
+          t.ref_no_2, 
+          t.item          AS comp_item, 
+          MIN(t.tran_date) AS tran_date, 
+          SUM(t.units)      AS units, 
+          SUM(t.total_cost) AS total_cost, 
+          NVL(MAX(vpq.qty), 1) AS comp_qty 
+     FROM ship s 
+     JOIN tran t 
+       ON t.ref_no_1 = s.distro_no 
+      AND (   (t.ref_pack_no IS NULL AND t.item = s.item) 
+           OR  t.ref_pack_no = s.item) 
+     LEFT JOIN v_packsku_qty vpq 
+       ON vpq.pack_no = t.ref_pack_no 
+      AND vpq.item    = t.item 
+    GROUP BY s.item, s.distro_no, t.src, t.tran_code, t.location, t.ref_no_2, t.item 
+), 
+
+booked AS ( 
+   SELECT ship_item, distro_no, src, tran_code, location, ref_no_2, 
+          MIN(tran_date)                 AS tran_date, 
+          COUNT(*)                       AS components, 
+          MAX(units / comp_qty)          AS ship_units, 
+          MIN(units / comp_qty)          AS ship_units_min, 
+          SUM(total_cost)                AS total_cost 
+     FROM comp 
+    GROUP BY ship_item, distro_no, src, tran_code, location, ref_no_2 
+) 
+SELECT s.item, 
+       s.pack_ind, 
+       s.distro_type, 
+       s.distro_no, 
+       s.from_vloc, 
+       s.ship_date, 
+       s.qty_expected, 
+       s.shipsku_unit_cost, 
+       (SELECT MAX(c.ship_cost) 
+          FROM als_int_ci_ship_cost c 
+         WHERE c.shipment_no = s.shipment 
+           AND c.item IN (s.item, (SELECT MAX(hb.part_number) FROM als_int_hb_attribs hb 
+                                    WHERE hb.rms_item_id = s.item)))            AS our_ship_cost, 
+       b.src, 
+       b.tran_code, 
+       b.location, 
+       b.ref_no_2, 
+       b.tran_date, 
+       b.components, 
+       b.ship_units, 
+       CASE WHEN b.ship_units != b.ship_units_min THEN 'UNEVEN PACK COMPONENTS' END AS pack_check, 
+       b.total_cost, 
+       ROUND(b.total_cost / NULLIF(b.ship_units, 0), 4)                          AS booked_unit_cost, 
+       ROUND(s.shipsku_unit_cost - b.total_cost / NULLIF(b.ship_units, 0), 4)    AS shipsku_minus_booked 
+  FROM ship s 
+  LEFT JOIN booked b 
+    ON b.ship_item = s.item 
+   AND b.distro_no = s.distro_no 
+ ORDER BY s.item, s.distro_no, b.tran_code, b.location, b.src 
+ITEM                      PACK_IND DISTRO_TYPE  DISTRO_NO  FROM_VLOC SHIP_DATE QTY_EXPECTED SHIPSKU_UNIT_COST OUR_SHIP_COST SRC                TRAN_CODE   LOCATION   REF_NO_2 TRAN_DATE COMPONENTS SHIP_UNITS PACK_CHECK             TOTAL_COST BOOKED_UNIT_COST SHIPSKU_MINUS_BOOKED
+------------------------- -------- ----------- ---------- ---------- --------- ------------ ----------------- ------------- ----------------- ---------- ---------- ---------- --------- ---------- ---------- ---------------------- ---------- ---------------- --------------------
+125165778                 N        T           3028628087     800008 01-DEC-26            2           92.4252               IF_TRAN_DATA              37     800004     593593 01-DEC-26          1          2                            14.884            7.442              84.9832 
+125165778                 N        T           3028628087     800008 01-DEC-26            2           92.4252               TRAN_DATA_HISTORY         37     800004     593593 01-DEC-26          1          2                            14.884            7.442              84.9832 
+125165778                 N        T           3028628087     800008 01-DEC-26            2           92.4252               IF_TRAN_DATA              38     800008     593593 01-DEC-26          1          2                            161.73           80.865              11.5602 
+125165778                 N        T           3028628087     800008 01-DEC-26            2           92.4252               TRAN_DATA_HISTORY         38     800008     593593 01-DEC-26          1          2                            161.73           80.865              11.5602 
+128855174                 N        T           3028628087     800008 01-DEC-26           22           45.2704               IF_TRAN_DATA              37     800004     593593 01-DEC-26          1         22                            80.183           3.6447              41.6257 
+128855174                 N        T           3028628087     800008 01-DEC-26           22           45.2704               TRAN_DATA_HISTORY         37     800004     593593 01-DEC-26          1         22                            80.183           3.6447              41.6257 
+128855174                 N        T           3028628087     800008 01-DEC-26           22           45.2704               IF_TRAN_DATA              38     800008     593593 01-DEC-26          1         22                             871.3          39.6045               5.6659 
+128855174                 N        T           3028628087     800008 01-DEC-26           22           45.2704               TRAN_DATA_HISTORY         38     800008     593593 01-DEC-26          1         22                             871.3          39.6045               5.6659 
+
+ 8 rows selected 
+
+old:SELECT cr.currency_code, cr.exchange_type, cr.effective_date, cr.exchange_rate,
+       sh.ship_date
+  FROM currency_rates cr,
+       shipment sh
+ WHERE sh.shipment = &shipment_no
+   AND cr.currency_code IN (
+          (SELECT w.currency_code FROM wh w WHERE w.wh = sh.from_loc),
+          (SELECT so.currency_code FROM system_options so))
+   AND cr.effective_date = (SELECT MAX(c2.effective_date)
+                              FROM currency_rates c2
+                             WHERE c2.currency_code = cr.currency_code
+                               AND c2.exchange_type = cr.exchange_type
+                               AND c2.effective_date <= sh.ship_date)
+ ORDER BY cr.currency_code, cr.exchange_type
+new:SELECT cr.currency_code, cr.exchange_type, cr.effective_date, cr.exchange_rate,
+       sh.ship_date
+  FROM currency_rates cr,
+       shipment sh
+ WHERE sh.shipment = 593593
+   AND cr.currency_code IN (
+          (SELECT w.currency_code FROM wh w WHERE w.wh = sh.from_loc),
+          (SELECT so.currency_code FROM system_options so))
+   AND cr.effective_date = (SELECT MAX(c2.effective_date)
+                              FROM currency_rates c2
+                             WHERE c2.currency_code = cr.currency_code
+                               AND c2.exchange_type = cr.exchange_type
+                               AND c2.effective_date <= sh.ship_date)
+ ORDER BY cr.currency_code, cr.exchange_type
+CURRENCY_CODE EXCHANGE_TYPE EFFECTIVE_DATE EXCHANGE_RATE SHIP_DATE
+------------- ------------- -------------- ------------- ---------
+AED           L             31-DEC-21             11.953 01-DEC-26 
+AED           O             22-MAR-22             11.953 01-DEC-26 
+AED           P             03-SEP-21             11.953 01-DEC-26 
+AED           R             29-SEP-21           12.19111 01-DEC-26 
+KWD           L             03-JUL-25                  1 01-DEC-26 
+KWD           O             31-JAN-21                  1 01-DEC-26 
+KWD           P             31-JAN-21                  1 01-DEC-26 
+KWD           R             01-JAN-01                  1 01-DEC-26 
+
+ 8 rows selected 
+
