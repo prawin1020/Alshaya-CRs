@@ -98,6 +98,9 @@ TYPE T_CHRG_CACHE IS TABLE OF NUMBER INDEX BY VARCHAR2(400);
 LP_spec_cache   T_CHRG_CACHE;
 LP_fixed_cache  T_CHRG_CACHE;
 LP_pct_cache    T_CHRG_CACHE;
+-- Booked cost per shipment / distro / item / from-loc (NULL = not posted), V2 only.
+-- Declared here: in a package body all variables must come before the first subprogram.
+LP_booked_cache T_CHRG_CACHE;
 
 ------------------------------------------------------------------------------------------
 -- Function : GET_CHRG_SPLIT
@@ -372,11 +375,6 @@ EXCEPTION
       return FALSE;
 END GET_CHRG_SPLIT;
 ------------------------------------------------------------------------------------------
-
-------------------------------------------------------------------------------------------
--- Cache of the booked cost per shipment / distro / item / from-loc (NULL = not posted).
-------------------------------------------------------------------------------------------
-LP_booked_cache  T_CHRG_CACHE;
 
 ------------------------------------------------------------------------------------------
 -- Function : GET_BOOKED_COST
