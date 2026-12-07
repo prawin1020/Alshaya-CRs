@@ -301,3 +301,36 @@ SELECT l.item, l.distro_type, l.distro_no, l.qty_expected, l.unit_cost,
   LEFT JOIN chrg c ON c.item = l.item AND c.distro_no = l.distro_no
  GROUP BY l.item, l.distro_type, l.distro_no, l.qty_expected, l.unit_cost
  ORDER BY l.item;
+
+
+/* Q20. Exchange rates for the from-loc and primary currency (latest 5 per type),
+        to check the primary -> from-loc conversion the package applies to the up-charge. */
+SELECT currency_code, exchange_type, effective_date, exchange_rate
+  FROM (SELECT cr.*,
+               ROW_NUMBER() OVER (PARTITION BY cr.currency_code, cr.exchange_type
+                                  ORDER BY cr.effective_date DESC) AS rn
+          FROM currency_rates cr
+         WHERE cr.currency_code IN (SELECT w.currency_code FROM wh w
+                                     WHERE w.wh = (SELECT from_loc FROM shipment WHERE shipment = &shipment_no))
+            OR cr.currency_code = (SELECT so.currency_code FROM system_options so))
+ WHERE rn <= 5
+ ORDER BY currency_code, exchange_type, effective_date DESC;
+
+
+/* Q21. Side by side for each item: SHIPSKU cost, our SHIP_COST, and what RMS booked
+        at the from location (tran 32 = transfer out at WAC) and up-charges (28/29). */
+SELECT sk.item, sk.distro_no, sk.unit_cost AS shipsku_unit_cost,
+       c.ship_cost                          AS our_ship_cost,
+       td.tran_code, td.location, td.tran_date, td.units, td.total_cost,
+       ROUND(td.total_cost / NULLIF(td.units, 0), 4)                 AS booked_unit_cost,
+       ROUND(c.ship_cost - td.total_cost / NULLIF(td.units, 0), 4)   AS diff_vs_booked
+  FROM shipsku sk
+  LEFT JOIN als_int_ci_ship_cost c
+         ON c.shipment_no = sk.shipment
+        AND c.item IN (sk.item, (SELECT hb.part_number FROM als_int_hb_attribs hb
+                                  WHERE hb.rms_item_id = sk.item AND ROWNUM = 1))
+  LEFT JOIN tran_data td
+         ON td.item = sk.item AND td.ref_no_1 = sk.distro_no
+        AND td.tran_code IN (28, 29, 30, 32)
+ WHERE sk.shipment = &shipment_no
+ ORDER BY sk.item, td.tran_code, td.location;
