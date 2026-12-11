@@ -13,8 +13,9 @@
      D5  Constraints (PK / UK / FK / check) with columns
      D6  Columns of every table (type, length, nullable)
      D7  View definitions (V_ITEM_MASTER, V_PACKSKU_QTY)
-     D8  Join map: every join / filter the package uses, and whether an index leads
-         with that column
+     D8  Join map: every join / filter the package uses (11-Dec version), and whether
+         an index leads with that column
+     D12 Step statistics of the last runs (needs ALS_INT_CI_SHIP_COST_STEP_LOG)
      D9  Volumes for one day (window below)
      D10 Execution plans (EXPLAIN PLAN, nothing is executed)
      D11 Actual SQL statistics of the package from the shared pool (needs
@@ -129,31 +130,26 @@ SELECT v.owner, v.view_name, v.text
 /* D8. Join map: each join / filter of the package, and the indexes whose FIRST column
        is that column on that table ("NONE" = no index can drive the access). */
 WITH joins AS (
-   SELECT 'C_SHIP_LINES' step, 'ALS_INT_ASN_STG'  tab, 'CREATE_DATETIME' col, 'run window (drives the run)' purpose FROM dual UNION ALL
-   SELECT 'C_SHIP_LINES', 'ALS_INT_ASN_STG',   'SHIPMENT_NO',  'EXISTS: ASN.SHIPMENT_NO = SH.SHIPMENT'          FROM dual UNION ALL
-   SELECT 'C_SHIP_LINES', 'SHIPMENT',          'SHIPMENT',     'SH.SHIPMENT = SK.SHIPMENT'                      FROM dual UNION ALL
-   SELECT 'C_SHIP_LINES', 'SHIPSKU',           'SHIPMENT',     'SK.SHIPMENT = SH.SHIPMENT'                      FROM dual UNION ALL
-   SELECT 'C_SHIP_LINES', 'WH',                'WH',           'W.WH = SH.FROM_LOC / VW.WH = AD.TO_LOC'         FROM dual UNION ALL
-   SELECT 'C_SHIP_LINES', 'WH',                'PHYSICAL_WH',  'VW.PHYSICAL_WH = SH.TO_LOC'                     FROM dual UNION ALL
-   SELECT 'C_SHIP_LINES', 'ITEM_MASTER',       'ITEM',         'IM.ITEM = SK.ITEM (V_ITEM_MASTER)'              FROM dual UNION ALL
-   SELECT 'C_SHIP_LINES', 'DIVISION',          'DIVISION',     'DV.DIVISION = IM.DIVISION'                      FROM dual UNION ALL
-   SELECT 'C_SHIP_LINES', 'ALS_INT_HB_ATTRIBS','RMS_ITEM_ID',  'HB.RMS_ITEM_ID(+) = SK.ITEM'                    FROM dual UNION ALL
-   SELECT 'C_SHIP_LINES', 'ALS_INT_CROSS_REF', 'ENTITY_TYPE',  'EXISTS: ENTITY_TYPE / ATTRIBUTE_1 / BRAND'      FROM dual UNION ALL
-   SELECT 'C_SHIP_LINES', 'ALS_INT_CROSS_REF', 'ATTRIBUTE_1',  'EXISTS: XR.ATTRIBUTE_1 = TO_CHAR(W.WH)'         FROM dual UNION ALL
-   SELECT 'C_SHIP_LINES', 'TSFHEAD',           'TSF_NO',       'TH.TSF_NO = SK.DISTRO_NO'                       FROM dual UNION ALL
-   SELECT 'C_SHIP_LINES', 'TSFDETAIL',         'TSF_NO',       'scalar MIN(TSF_SEQ_NO): TSF_NO + ITEM'          FROM dual UNION ALL
-   SELECT 'C_SHIP_LINES', 'ALLOC_HEADER',      'ALLOC_NO',     'AH.ALLOC_NO = SK.DISTRO_NO'                     FROM dual UNION ALL
-   SELECT 'C_SHIP_LINES', 'ALLOC_DETAIL',      'ALLOC_NO',     'AD.ALLOC_NO = AH.ALLOC_NO'                      FROM dual UNION ALL
-   SELECT 'GET_CHRG_SPLIT (V1 fallback)', 'TSFDETAIL_CHRG', 'TSF_NO',   'TSF_NO + TSF_SEQ_NO + FROM/TO + ITEM'  FROM dual UNION ALL
-   SELECT 'GET_CHRG_SPLIT (V1 fallback)', 'ALLOC_CHRG',     'ALLOC_NO', 'ALLOC_NO + TO_LOC + ITEM'              FROM dual UNION ALL
-   SELECT 'GET_CHRG_SPLIT (V1 fallback)', 'ELC_COMP',       'COMP_ID',  'E.COMP_ID = charge COMP_ID'            FROM dual UNION ALL
-   SELECT 'V2 booked cost', 'TRAN_DATA',         'REF_NO_2',  'REF_NO_2 IN (run shipments)'                     FROM dual UNION ALL
-   SELECT 'V2 booked cost', 'TRAN_DATA',         'TRAN_DATE', 'tran_date window'                                FROM dual UNION ALL
-   SELECT 'V2 booked cost', 'IF_TRAN_DATA',      'REF_NO_2',  'REF_NO_2 IN (shipments not found yet)'           FROM dual UNION ALL
-   SELECT 'V2 booked cost', 'IF_TRAN_DATA',      'TRAN_DATE', 'tran_date window'                                FROM dual UNION ALL
-   SELECT 'V2 booked cost', 'TRAN_DATA_HISTORY', 'REF_NO_2',  'REF_NO_2 IN (shipments not found yet)'           FROM dual UNION ALL
-   SELECT 'V2 booked cost', 'TRAN_DATA_HISTORY', 'TRAN_DATE', 'tran_date window (partition pruning?)'           FROM dual UNION ALL
-   SELECT 'Archive',        'ALS_INT_CI_SHIP_COST', 'PROCESS_STATUS', 'archive / delete status C'              FROM dual
+   SELECT 'C_SHIP_LINES' step, 'ALS_INT_ASN_STG'  tab, 'CREATE_DATETIME' col, 'RUN_SHIP: run window (drives the run)' purpose FROM dual UNION ALL
+   SELECT 'C_SHIP_LINES', 'SHIPMENT',          'SHIPMENT',      'SH.SHIPMENT = RUN_SHIP.SHIPMENT_NO'            FROM dual UNION ALL
+   SELECT 'C_SHIP_LINES', 'SHIPSKU',           'SHIPMENT',      'SK.SHIPMENT = SH.SHIPMENT'                     FROM dual UNION ALL
+   SELECT 'C_SHIP_LINES', 'WH',                'WH',            'W.WH = SH.FROM_LOC / FW.WH = distro from-WH'   FROM dual UNION ALL
+   SELECT 'C_SHIP_LINES', 'WH',                'TSF_ENTITY_ID', 'FW.TSF_ENTITY_ID = 178 (filter only)'          FROM dual UNION ALL
+   SELECT 'C_SHIP_LINES', 'ITEM_MASTER',       'ITEM',          'IM.ITEM = SK.ITEM (V_ITEM_MASTER)'             FROM dual UNION ALL
+   SELECT 'C_SHIP_LINES', 'DIVISION',          'DIVISION',      'DV.DIVISION = IM.DIVISION'                     FROM dual UNION ALL
+   SELECT 'C_SHIP_LINES', 'ALS_INT_HB_ATTRIBS','RMS_ITEM_ID',   'HB.RMS_ITEM_ID(+) = SK.ITEM'                   FROM dual UNION ALL
+   SELECT 'C_SHIP_LINES', 'TSFHEAD',           'TSF_NO',        'TH.TSF_NO = SK.DISTRO_NO'                      FROM dual UNION ALL
+   SELECT 'C_SHIP_LINES', 'ALLOC_HEADER',      'ALLOC_NO',      'AH.ALLOC_NO = SK.DISTRO_NO'                    FROM dual UNION ALL
+   SELECT 'OLD cursor (removed)', 'ALS_INT_CROSS_REF', 'ATTRIBUTE_1', 'EXISTS on XR.ATTRIBUTE_1 = TO_CHAR(W.WH)' FROM dual UNION ALL
+   SELECT 'V1 fallback only', 'TSFDETAIL',      'TSF_NO',   'MIN(TSF_SEQ_NO): TSF_NO + ITEM'                    FROM dual UNION ALL
+   SELECT 'V1 fallback only', 'TSFDETAIL_CHRG', 'TSF_NO',   'TSF_NO + TSF_SEQ_NO + FROM/TO + ITEM'              FROM dual UNION ALL
+   SELECT 'V1 fallback only', 'ALLOC_DETAIL',   'ALLOC_NO', 'ALLOC_NO + TO_LOC (to-locs of the shipment)'       FROM dual UNION ALL
+   SELECT 'V1 fallback only', 'ALLOC_CHRG',     'ALLOC_NO', 'ALLOC_NO + TO_LOC + ITEM'                          FROM dual UNION ALL
+   SELECT 'V1 fallback only', 'ELC_COMP',       'COMP_ID',  'E.COMP_ID = charge COMP_ID'                        FROM dual UNION ALL
+   SELECT 'V2 booked cost', 'TRAN_DATA',        'REF_NO_2',  'REF_NO_2 IN (run shipments)'                      FROM dual UNION ALL
+   SELECT 'V2 booked cost', 'TRAN_DATA',        'TRAN_DATE', 'tran_date window'                                 FROM dual UNION ALL
+   SELECT 'V2 booked cost', 'IF_TRAN_DATA',     'REF_NO_2',  'REF_NO_2 IN (shipments still missing a line)'     FROM dual UNION ALL
+   SELECT 'Archive',        'ALS_INT_CI_SHIP_COST', 'PROCESS_STATUS', 'archive / delete status C'               FROM dual
 )
 SELECT j.step, j.tab, j.col, j.purpose,
        NVL((SELECT LISTAGG(ic.index_owner || '.' || ic.index_name, ', ')
@@ -235,28 +231,29 @@ SELECT TD.REF_NO_2, TD.REF_NO_1, TD.LOCATION, TD.ITEM, SUM(TD.TOTAL_COST), SUM(T
  GROUP BY TD.REF_NO_2, TD.REF_NO_1, TD.LOCATION, TD.ITEM;
 SELECT * FROM TABLE(DBMS_XPLAN.DISPLAY(NULL, 'SHIPCOST_HIST', 'TYPICAL'));
 
--- D10d. Main cursor, transfer branch
+-- D10d. Driving cursor (11-Dec version), transfer branch
 EXPLAIN PLAN SET STATEMENT_ID = 'SHIPCOST_CUR' FOR
-SELECT SH.SHIPMENT, SK.SEQ_NO, SK.ITEM, SK.UNIT_COST,
-       (SELECT MIN(TD.TSF_SEQ_NO) FROM TSFDETAIL TD
-         WHERE TD.TSF_NO = SK.DISTRO_NO AND TD.ITEM = SK.ITEM) TSF_SEQ_NO,
-       TH.FROM_LOC, TH.TO_LOC
-  FROM SHIPMENT SH, SHIPSKU SK, WH W, ALS_INT_HB_ATTRIBS HB, V_ITEM_MASTER IM, DIVISION DV, TSFHEAD TH
- WHERE SH.SHIPMENT = SK.SHIPMENT
-   AND SH.FROM_LOC = W.WH
-   AND SK.ITEM = IM.ITEM
-   AND IM.DIVISION = DV.DIVISION
-   AND SK.ITEM = HB.RMS_ITEM_ID(+)
+WITH RUN_SHIP AS (
+   SELECT /*+ MATERIALIZE */ DISTINCT ASN.SHIPMENT_NO
+     FROM ALS_INT_ASN_STG ASN
+    WHERE ASN.DOC_TYPE = 'TSF' AND ASN.ACTION_TYPE = 'Create'
+      AND ASN.CREATE_DATETIME > :last_run AND ASN.CREATE_DATETIME <= :this_run)
+SELECT SH.SHIPMENT, SH.BOL_NO, NVL(HB.PART_NUMBER, SK.ITEM), SK.ITEM, SH.FROM_LOC,
+       W.WH_NAME_SECONDARY, W.CURRENCY_CODE, SUBSTR(DV.DIV_NAME, 1, 3),
+       SK.QTY_EXPECTED, SK.UNIT_COST, SH.SHIP_DATE, SH.TO_LOC, SK.DISTRO_NO, TH.FROM_LOC
+  FROM RUN_SHIP RS, SHIPMENT SH, SHIPSKU SK, WH W, ALS_INT_HB_ATTRIBS HB,
+       V_ITEM_MASTER IM, DIVISION DV, TSFHEAD TH, WH FW
+ WHERE SH.SHIPMENT = RS.SHIPMENT_NO
+   AND SK.SHIPMENT = SH.SHIPMENT
    AND SH.FROM_LOC_TYPE = 'W'
-   AND EXISTS (SELECT 1 FROM ALS_INT_ASN_STG ASN
-                WHERE ASN.SHIPMENT_NO = SH.SHIPMENT AND ASN.DOC_TYPE = 'TSF'
-                  AND ASN.ACTION_TYPE = 'Create'
-                  AND ASN.CREATE_DATETIME > :last_run AND ASN.CREATE_DATETIME <= :this_run)
-   AND EXISTS (SELECT 1 FROM ALS_INT_CROSS_REF XR
-                WHERE XR.ENTITY_TYPE = 'WAREHOUSE' AND XR.ATTRIBUTE_1 = TO_CHAR(W.WH)
-                  AND XR.BRAND = SUBSTR(DV.DIV_NAME, 1, 3) AND XR.ATTRIBUTE_36 = 'Y')
+   AND W.WH = SH.FROM_LOC
+   AND IM.ITEM = SK.ITEM
+   AND DV.DIVISION = IM.DIVISION
+   AND HB.RMS_ITEM_ID(+) = SK.ITEM
    AND SK.DISTRO_TYPE = 'T'
-   AND SK.DISTRO_NO = TH.TSF_NO;
+   AND TH.TSF_NO = SK.DISTRO_NO
+   AND FW.WH = TH.FROM_LOC
+   AND FW.TSF_ENTITY_ID = 178;
 SELECT * FROM TABLE(DBMS_XPLAN.DISPLAY(NULL, 'SHIPCOST_CUR', 'TYPICAL'));
 
 
@@ -273,3 +270,11 @@ SELECT s.sql_id, s.executions,
     OR (UPPER(s.sql_text) LIKE '%TRAN_DATA%REF_NO_2%' AND UPPER(s.sql_text) NOT LIKE '%V$SQL%')
  ORDER BY s.elapsed_time DESC
  FETCH FIRST 30 ROWS ONLY;
+
+
+/* D12. Step statistics of the last 10 runs (table from ALS_INT_CI_SHIP_COST_STEP_LOG.sql) */
+SELECT l.run_id, l.step_no, l.step_name, l.row_count, l.elapsed_sec, l.note, l.log_datetime
+  FROM als_int_ci_ship_cost_step_log l
+ WHERE l.run_id IN (SELECT run_id FROM (SELECT DISTINCT run_id FROM als_int_ci_ship_cost_step_log
+                                         ORDER BY run_id DESC) WHERE ROWNUM <= 10)
+ ORDER BY l.run_id DESC, l.step_no;

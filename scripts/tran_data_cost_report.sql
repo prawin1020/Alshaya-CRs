@@ -184,8 +184,8 @@ SELECT cr.currency_code, cr.exchange_type, cr.effective_date, cr.exchange_rate,
                     a % of the WAC at ship time.
        v2_booked  = what V2 reads: tran 32 / 38 at the from-loc, ref_no_1 = distro,
                     ref_no_2 = shipment, units > 0, amount = TOTAL_RETAIL on 38 /
-                    TOTAL_COST on 32, from the first of TRAN_DATA,
-                    IF_TRAN_DATA, TRAN_DATA_HISTORY that has rows; per item / component
+                    TOTAL_COST on 32, from TRAN_DATA, else IF_TRAN_DATA (the package
+                    does not read TRAN_DATA_HISTORY; R1 still shows it); per item / component
                     SUM(total_cost) / SUM(units) over its carton rows (total_cost is
                     rounded per carton, so one carton alone can be off), pack =
                     SUM(component unit cost * qty in pack).
@@ -258,11 +258,6 @@ td AS (
    UNION ALL
    SELECT 2, t.item, t.ref_pack_no, t.location, t.tran_date, t.tran_code, t.units, t.total_cost, t.total_retail, t.ref_no_1, t.ref_no_2 FROM if_tran_data t
     WHERE t.ref_no_2 = &shipment_no AND t.tran_code IN (32, 38) AND t.units > 0
-   UNION ALL
-   SELECT 3, t.item, t.ref_pack_no, t.location, t.tran_date, t.tran_code, t.units, t.total_cost, t.total_retail, t.ref_no_1, t.ref_no_2 FROM tran_data_history t
-    WHERE t.ref_no_2 = &shipment_no AND t.tran_code IN (32, 38) AND t.units > 0
-      AND t.tran_date BETWEEN (SELECT TRUNC(ship_date) - 1 FROM shipment WHERE shipment = &shipment_no)
-                          AND (SELECT TRUNC(ship_date) + 7 FROM shipment WHERE shipment = &shipment_no)
 ),
 -- carton rows of each SHIPSKU line, per source table
 bk_rows AS (
@@ -310,7 +305,7 @@ SELECT l.seq_no, l.item, l.pack_ind, l.pack_type, l.distro_type, l.distro_no, l.
        CASE WHEN l.pack_ind = 'N' AND s.spec_comps = 0 AND l.unit_cost IS NOT NULL
             THEN ROUND((l.unit_cost - NVL(s.fixed_chrg, 0)) / (1 + NVL(s.value_pct, 0)), 4)
        END                                                                    AS v1_preview,
-       DECODE(b.prio, 1, 'TRAN_DATA', 2, 'IF_TRAN_DATA', 3, 'TRAN_DATA_HISTORY') AS v2_source,
+       DECODE(b.prio, 1, 'TRAN_DATA', 2, 'IF_TRAN_DATA')                     AS v2_source,
        b.v2_rows,
        b.v2_comps,
        ROUND(b.v2_booked, 4)                                                  AS v2_booked,

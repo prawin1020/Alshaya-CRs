@@ -1,5 +1,7 @@
 create or replace PACKAGE BODY ALS_INT_CI_SHIP_COST_PKG AS
 --desc ALS_INT_CI_SHIP_COST;
+-- V1 BUILD (reverse-engineered cost for every line). Same source as
+-- ALS_INT_CI_SHIP_COST_PKG_V2_TRAN_DATA.sql with LP_use_tran_data = FALSE.
 ------------------------------------------------------------------------------------------
 -- Change history
 -- 04-Nov-2026  SHIP_COST now holds the shipment unit cost EXCLUDING up-charges.
@@ -65,6 +67,71 @@ create or replace PACKAGE BODY ALS_INT_CI_SHIP_COST_PKG AS
 --     booked cost = (UNIT_COST - specific - price-based) / (1 + sum of other rates)
 --   C_SHIP_LINES now returns one row per SHIPSKU line (SEQ_NO, SHIP_DATE); the line
 --   cost is not rounded before the quantity-weighted SHIP_COST.
+--
+-- 07-Dec-2026  V2 - SHIP_COST read from the 32 / 38 postings themselves (TRAN_DATA).
+--
+--   Same package as V1 (deploy ONE of the two). Each SHIPSKU line first looks up what
+--   RMS actually posted, in this order, reading the next table ONLY when nothing is
+--   found in the previous one (postings normally sit in TRAN_DATA):
+--      TRAN_DATA          - current day, before the daily purge
+--      IF_TRAN_DATA       - interface copy (lower environments)
+--      TRAN_DATA_HISTORY  - last fallback (production after the purge)
+--   Match: tran_code 32 / 38, location = charge from-loc (virtual WH), ref_no_1 =
+--   distro, ref_no_2 = shipment, units > 0, tran_date ship_date - 1 .. ship_date + 7,
+--   and item = SHIPSKU item (no ref_pack_no) or ref_pack_no = SHIPSKU item (packs are
+--   posted per component).
+--   There can be many rows per item (one per carton, no carton reference, units vary;
+--   unit cost does not). TOTAL_COST is rounded to the currency decimals on EACH carton
+--   row, so one carton alone can be off in the 4th decimal (e.g. 396.05 / 10 = 39.6050
+--   vs 871.30 / 22 = 39.6045). The unit cost is therefore taken over all carton rows of
+--   the shipment / distro / item in the table used (rows are never added across tables):
+--      item  : SUM(total_cost) / SUM(units)
+--      pack  : SUM over components of (SUM(total_cost) / SUM(units)) * qty in pack;
+--              used only if every component of the pack (V_PACKSKU_QTY) is found.
+--   Not rounded per line; SHIP_COST is rounded to 4 decimals once.
+--
+-- 11-Dec-2026  V2 performance + tran 38 amount.
+--
+--   Production: one day of shipments took about an hour. The lookup ran one TRAN_DATA
+--   query per SHIPSKU line (REF_NO_1 / REF_NO_2 are not indexed in RMS: a full scan per
+--   line), and each line not found went on to scan IF_TRAN_DATA and TRAN_DATA_HISTORY.
+--   Now:
+--     - all lines of the run are read first;
+--     - each TRAN_DATA table is read ONCE per block of up to 500 shipments
+--       (REF_NO_2 IN (...), tran_date window of the block), and only for shipments
+--       that still have a line without a booked cost (LOAD_BOOKED_CHUNK);
+--     - lines then pick their cost from memory (LP_booked_cache, BOOKED_KEY).
+--   Tran 38 is priced from TOTAL_RETAIL (tran 32 from TOTAL_COST).
+--   If nothing is found the line falls back to the V1 calculation (GET_CHRG_SPLIT).
+--   A table that does not exist in the schema (ORA-00942) is skipped.
+--   TRAN_DATA_HISTORY is large: the lookup needs tran_date partition pruning or an
+--   index leading with ref_no_2 / ref_no_1 to be practical.
+--
+-- 11-Dec-2026  Driving cursor, TRAN_DATA lookup order, step statistics.
+--
+--   - Location filter: ALS_INT_CROSS_REF EXISTS replaced by WH.TSF_ENTITY_ID =
+--     LP_tsf_entity_id (178) on the distro's from virtual WH (TSFHEAD.FROM_LOC /
+--     ALLOC_HEADER.WH). The brand-level enablement of the cross-ref is no longer used.
+--   - Driving cursor starts from the run's ASN shipments (RUN_SHIP) and no longer joins
+--     TSFDETAIL (seq scalar), ALLOC_DETAIL or the virtual to-WH. They are only needed for
+--     the V1 charge calculation and are read in GET_NET_COST_V1 for lines with no
+--     posting. Not joining ALLOC_DETAIL also removes a duplication: an allocation to two
+--     virtual WHs of the same physical WH matched each SHIPSKU line twice.
+--   - Allocations to several virtual WHs of one physical WH: SHIPSKU holds only the
+--     alloc_no. V2 takes SUM(amount) / SUM(units) over all 32 / 38 rows of the shipment /
+--     alloc / item, i.e. the qty-weighted cost of both destinations. The V1 fallback
+--     computes the net cost per destination and weights it by ALLOC_DETAIL.QTY_ALLOCATED.
+--   - Booked lookup keyed on shipment / distro / item (32 / 38 are posted only at the
+--     distro's from-loc). TRAN_DATA first; IF_TRAN_DATA only for shipments that still
+--     have a line without a posting; lines already found are never replaced.
+--   - TRAN_DATA_HISTORY is no longer read. SOP: if the batch has not run for more than
+--     a day, or backdated shipments must be processed, Ops reload the tran 32 / 38 rows
+--     of those shipments into IF_TRAN_DATA and then run this load.
+--   - Step statistics: V$SESSION.ACTION, DBMS_OUTPUT and ALS_INT_CI_SHIP_COST_STEP_LOG
+--     (optional table, ALS_INT_CI_SHIP_COST_STEP_LOG.sql). Steps: 1 watermark,
+--     2 archive, 3 driving cursor, 4 TRAN_DATA, 5 IF_TRAN_DATA, 6 net cost + aggregate
+--     (V1 time shown separately), 7 insert, 8 watermark + commit, 9 total.
+--   - V1 and V2 are one source: the V1 file is this package with LP_use_tran_data FALSE.
 ------------------------------------------------------------------------------------------
 
 ------------------------------------------------------------------------------------------
@@ -74,6 +141,19 @@ TYPE T_CHRG_CACHE IS TABLE OF NUMBER INDEX BY VARCHAR2(400);
 LP_spec_cache   T_CHRG_CACHE;
 LP_fixed_cache  T_CHRG_CACHE;
 LP_pct_cache    T_CHRG_CACHE;
+-- Booked amount per shipment / distro / item (only keys found).
+-- Declared here: in a package body all variables must come before the first subprogram.
+LP_booked_cache T_CHRG_CACHE;
+
+------------------------------------------------------------------------------------------
+-- Settings
+--   LP_tsf_entity_id : only shipments whose distro from-WH (virtual) belongs to this
+--                      transfer entity are loaded (replaces ALS_INT_CROSS_REF).
+--   LP_use_tran_data : TRUE  = V2, cost from the tran 32 / 38 posting, V1 as fallback
+--                      FALSE = V1, reverse-engineered cost for every line
+------------------------------------------------------------------------------------------
+LP_tsf_entity_id  CONSTANT NUMBER  := 178;
+LP_use_tran_data  CONSTANT BOOLEAN := FALSE;   -- V1 build
 
 ------------------------------------------------------------------------------------------
 -- Function : GET_CHRG_SPLIT
@@ -349,6 +429,261 @@ EXCEPTION
 END GET_CHRG_SPLIT;
 ------------------------------------------------------------------------------------------
 
+------------------------------------------------------------------------------------------
+-- Function : BOOKED_KEY
+-- Purpose  : Key of LP_booked_cache: shipment | distro | SHIPSKU item. Same expression
+--            for the TRAN_DATA rows (REF_NO_2 | REF_NO_1 | NVL(REF_PACK_NO, ITEM)) and
+--            the SHIPSKU lines. The location is not needed: tran 32 / 38 of a shipment /
+--            distro is posted only at the distro's from-loc.
+------------------------------------------------------------------------------------------
+FUNCTION BOOKED_KEY
+(
+   I_shipment   IN NUMBER,
+   I_distro_no  IN NUMBER,
+   I_item       IN VARCHAR2
+)
+RETURN VARCHAR2
+IS
+BEGIN
+   return TO_CHAR(I_shipment) || '|' || TO_CHAR(I_distro_no) || '|' || I_item;
+END BOOKED_KEY;
+------------------------------------------------------------------------------------------
+
+------------------------------------------------------------------------------------------
+-- Function : LOAD_BOOKED_CHUNK
+-- Purpose  : ONE set-based read of TRAN_DATA or IF_TRAN_DATA for a block of up to 500
+--            shipments. Fills LP_booked_cache with the unit amount (from-loc currency)
+--            RMS posted on tran 32 / 38, per shipment / distro / SHIPSKU item:
+--               amount   : TOTAL_RETAIL for tran 38, TOTAL_COST for tran 32
+--               item     : SUM(amount) / SUM(units) over its carton rows (and over all
+--                          to-locations of the distro, e.g. an allocation to two
+--                          virtual WHs of the same physical WH)
+--               pack     : SUM over components of (SUM(amount) / SUM(units)) * qty in
+--                          pack, only when every component (V_PACKSKU_QTY) is posted
+--            Keys already in the cache (found in TRAN_DATA) are never overwritten.
+--            Dynamic SQL so the package compiles where a table is absent; a missing
+--            table (ORA-00942) is skipped. O_rows = keys added.
+------------------------------------------------------------------------------------------
+FUNCTION LOAD_BOOKED_CHUNK
+(
+   O_error_message   IN OUT RTK_ERRORS.RTK_TEXT%TYPE,
+   O_rows            IN OUT NUMBER,
+   I_table           IN     VARCHAR2,
+   I_ship_list       IN     VARCHAR2,
+   I_date_from       IN     DATE,
+   I_date_to         IN     DATE
+)
+RETURN BOOLEAN
+IS
+   L_program     VARCHAR2(100) := 'ALS_INT_CI_SHIP_COST_PKG.LOAD_BOOKED_CHUNK';
+   L_sql         VARCHAR2(32767);
+   L_key         VARCHAR2(400);
+
+   TYPE T_NUM_TAB IS TABLE OF NUMBER;
+   TYPE T_VC_TAB  IS TABLE OF VARCHAR2(25);
+   L_ship        T_NUM_TAB;
+   L_distro      T_NUM_TAB;
+   L_item        T_VC_TAB;
+   L_cost        T_NUM_TAB;
+
+   TABLE_NOT_FOUND  EXCEPTION;
+   PRAGMA EXCEPTION_INIT(TABLE_NOT_FOUND, -942);
+BEGIN
+   L_sql := 'SELECT X.REF_NO_2, X.REF_NO_1, X.SHIP_ITEM, ' ||
+            '       SUM(X.UNIT_COST * X.COMP_QTY) ' ||
+            '  FROM (SELECT TD.REF_NO_2, TD.REF_NO_1, ' ||
+            '               NVL(TD.REF_PACK_NO, TD.ITEM) SHIP_ITEM, ' ||
+            '               TD.ITEM, ' ||
+            '               SUM(CASE WHEN TD.TRAN_CODE = 38 THEN TD.TOTAL_RETAIL ' ||
+            '                        ELSE TD.TOTAL_COST END) / SUM(TD.UNITS) UNIT_COST, ' ||
+            '               MAX(NVL(V.QTY, 1)) COMP_QTY ' ||
+            '          FROM ' || I_table || ' TD, V_PACKSKU_QTY V ' ||
+            '         WHERE TD.REF_NO_2 IN (' || I_ship_list || ') ' ||
+            '           AND TD.TRAN_CODE IN (32, 38) ' ||
+            '           AND TD.UNITS     > 0 ' ||
+            '           AND TD.TRAN_DATE BETWEEN :d_from AND :d_to ' ||
+            '           AND V.PACK_NO(+) = TD.REF_PACK_NO ' ||
+            '           AND V.ITEM(+)    = TD.ITEM ' ||
+            '         GROUP BY TD.REF_NO_2, TD.REF_NO_1, ' ||
+            '                  NVL(TD.REF_PACK_NO, TD.ITEM), TD.ITEM) X ' ||
+            ' GROUP BY X.REF_NO_2, X.REF_NO_1, X.SHIP_ITEM ' ||
+            'HAVING COUNT(*) = (SELECT GREATEST(COUNT(*), 1) FROM V_PACKSKU_QTY P ' ||
+            '                    WHERE P.PACK_NO = X.SHIP_ITEM)';
+   BEGIN
+      EXECUTE IMMEDIATE L_sql
+         BULK COLLECT INTO L_ship, L_distro, L_item, L_cost
+         USING I_date_from, I_date_to;
+   EXCEPTION
+      WHEN TABLE_NOT_FOUND THEN
+         return TRUE;
+   END;
+
+   FOR i IN 1 .. L_ship.COUNT LOOP
+      L_key := BOOKED_KEY(L_ship(i), L_distro(i), L_item(i));
+      if NOT LP_booked_cache.EXISTS(L_key) then
+         LP_booked_cache(L_key) := L_cost(i);
+         O_rows := O_rows + 1;
+      end if;
+   END LOOP;
+
+   return TRUE;
+
+EXCEPTION
+   WHEN OTHERS THEN
+      O_error_message := SQL_LIB.CREATE_MSG('PACKAGE_ERROR', SQLERRM || ' [' || I_table || ']',
+                                            L_program, TO_CHAR(SQLCODE));
+      return FALSE;
+END LOAD_BOOKED_CHUNK;
+------------------------------------------------------------------------------------------
+
+------------------------------------------------------------------------------------------
+-- Function : GET_NET_COST_V1
+-- Purpose  : V1 (reverse-engineered) net unit cost of one SHIPSKU line, for lines with
+--            no tran 32 / 38 posting found. The charge tables are read only here, so the
+--            driving cursor no longer joins TSFDETAIL / ALLOC_DETAIL.
+--              'T' : to = TSFHEAD.TO_LOC, seq = MIN(TSFDETAIL.TSF_SEQ_NO) of the item.
+--              'A' : SHIPSKU only holds the alloc_no. The to-locs are the ALLOC_DETAIL
+--                    rows for the shipment's to-loc: the store itself, or EVERY virtual
+--                    WH under the shipment's physical to-WH (an allocation can go to two
+--                    virtual WHs of the same physical WH). The net cost is worked out per
+--                    to-loc (charges can differ) and weighted by QTY_ALLOCATED.
+--            net = (UNIT_COST - specific - price-based charges) / (1 + value %)
+------------------------------------------------------------------------------------------
+FUNCTION GET_NET_COST_V1
+(
+   O_error_message   IN OUT RTK_ERRORS.RTK_TEXT%TYPE,
+   O_net_cost        IN OUT NUMBER,
+   I_distro_type     IN     SHIPSKU.DISTRO_TYPE%TYPE,
+   I_distro_no       IN     SHIPSKU.DISTRO_NO%TYPE,
+   I_item            IN     SHIPSKU.ITEM%TYPE,
+   I_unit_cost       IN     SHIPSKU.UNIT_COST%TYPE,
+   I_ship_date       IN     SHIPMENT.SHIP_DATE%TYPE,
+   I_ship_to_loc     IN     SHIPMENT.TO_LOC%TYPE,
+   I_from_loc        IN     SHIPMENT.FROM_LOC%TYPE,
+   I_from_loc_type   IN     SHIPMENT.FROM_LOC_TYPE%TYPE
+)
+RETURN BOOLEAN
+IS
+   L_program     VARCHAR2(100) := 'ALS_INT_CI_SHIP_COST_PKG.GET_NET_COST_V1';
+   L_spec        NUMBER;
+   L_fixed       NUMBER;
+   L_pct         NUMBER;
+   L_net         NUMBER;
+   L_tsf_seq_no  TSFDETAIL.TSF_SEQ_NO%TYPE;
+   L_to_loc      TSFHEAD.TO_LOC%TYPE;
+   L_to_loc_type TSFHEAD.TO_LOC_TYPE%TYPE;
+   L_ext         NUMBER := 0;
+   L_wgt         NUMBER := 0;
+   L_sum         NUMBER := 0;
+   L_cnt         NUMBER := 0;
+
+   CURSOR C_TSF IS
+      SELECT TH.TO_LOC,
+             TH.TO_LOC_TYPE,
+             (SELECT MIN(TD.TSF_SEQ_NO)
+                FROM TSFDETAIL TD
+               WHERE TD.TSF_NO = TH.TSF_NO
+                 AND TD.ITEM   = I_item)
+        FROM TSFHEAD TH
+       WHERE TH.TSF_NO = I_distro_no;
+
+   CURSOR C_ALLOC_TO IS
+      SELECT AD.TO_LOC,
+             AD.TO_LOC_TYPE,
+             NVL(AD.QTY_ALLOCATED, 0) QTY
+        FROM ALLOC_DETAIL AD
+       WHERE AD.ALLOC_NO = I_distro_no
+         AND (   (AD.TO_LOC_TYPE = 'W'
+                  AND AD.TO_LOC IN (SELECT VW.WH FROM WH VW WHERE VW.PHYSICAL_WH = I_ship_to_loc))
+              OR (AD.TO_LOC_TYPE != 'W' AND AD.TO_LOC = I_ship_to_loc));
+BEGIN
+   O_net_cost := I_unit_cost;
+   if I_unit_cost is NULL or I_from_loc is NULL then
+      return TRUE;
+   end if;
+
+   if I_distro_type = 'T' then
+      open C_TSF;
+      fetch C_TSF into L_to_loc, L_to_loc_type, L_tsf_seq_no;
+      close C_TSF;
+      if L_to_loc is NOT NULL then
+         if GET_CHRG_SPLIT(O_error_message, L_spec, L_fixed, L_pct,
+                           I_distro_type, I_distro_no, L_tsf_seq_no, I_ship_date, I_item,
+                           I_from_loc, I_from_loc_type, L_to_loc, L_to_loc_type) = FALSE then
+            return FALSE;
+         end if;
+         O_net_cost := (I_unit_cost - L_spec - L_fixed) / (1 + L_pct);
+      end if;
+
+   elsif I_distro_type = 'A' then
+      FOR r IN C_ALLOC_TO LOOP
+         if GET_CHRG_SPLIT(O_error_message, L_spec, L_fixed, L_pct,
+                           I_distro_type, I_distro_no, NULL, I_ship_date, I_item,
+                           I_from_loc, I_from_loc_type, r.TO_LOC, r.TO_LOC_TYPE) = FALSE then
+            return FALSE;
+         end if;
+         L_net := (I_unit_cost - L_spec - L_fixed) / (1 + L_pct);
+         L_ext := L_ext + L_net * r.QTY;
+         L_wgt := L_wgt + r.QTY;
+         L_sum := L_sum + L_net;
+         L_cnt := L_cnt + 1;
+      END LOOP;
+      if L_wgt > 0 then
+         O_net_cost := L_ext / L_wgt;
+      elsif L_cnt > 0 then
+         O_net_cost := L_sum / L_cnt;
+      end if;
+   end if;
+
+   return TRUE;
+
+EXCEPTION
+   WHEN OTHERS THEN
+      O_error_message := SQL_LIB.CREATE_MSG('PACKAGE_ERROR', SQLERRM, L_program, TO_CHAR(SQLCODE));
+      return FALSE;
+END GET_NET_COST_V1;
+------------------------------------------------------------------------------------------
+
+------------------------------------------------------------------------------------------
+-- Procedure : LOG_STEP
+-- Purpose   : Step statistics. Each step is
+--               - shown in V$SESSION.ACTION while it runs (DBMS_APPLICATION_INFO),
+--               - written to DBMS_OUTPUT,
+--               - inserted into ALS_INT_CI_SHIP_COST_STEP_LOG (autonomous transaction)
+--                 when that table exists (see ALS_INT_CI_SHIP_COST_STEP_LOG.sql);
+--                 if it does not, logging is skipped and the load is not affected.
+------------------------------------------------------------------------------------------
+PROCEDURE LOG_STEP
+(
+   I_run_id      IN NUMBER,
+   I_step_no     IN NUMBER,
+   I_step_name   IN VARCHAR2,
+   I_row_count   IN NUMBER,
+   I_start_cs    IN NUMBER,
+   I_note        IN VARCHAR2 DEFAULT NULL
+)
+IS
+   PRAGMA AUTONOMOUS_TRANSACTION;
+   L_sec  NUMBER := ROUND((DBMS_UTILITY.GET_TIME - I_start_cs) / 100, 2);
+BEGIN
+   DBMS_OUTPUT.PUT_LINE(RPAD(I_step_no || ' ' || I_step_name, 34) ||
+                        ' rows ' || LPAD(NVL(TO_CHAR(I_row_count), '-'), 9) ||
+                        '  sec ' || LPAD(TO_CHAR(L_sec, 'FM99990.00'), 9) ||
+                        CASE WHEN I_note IS NOT NULL THEN '  ' || I_note END);
+   BEGIN
+      EXECUTE IMMEDIATE
+         'INSERT INTO ALS_INT_CI_SHIP_COST_STEP_LOG ' ||
+         '(RUN_ID, STEP_NO, STEP_NAME, ROW_COUNT, ELAPSED_SEC, NOTE, LOG_DATETIME) ' ||
+         'VALUES (:1, :2, :3, :4, :5, :6, SYSDATE)'
+         USING I_run_id, I_step_no, I_step_name, I_row_count, L_sec, SUBSTR(I_note, 1, 400);
+      COMMIT;
+   EXCEPTION
+      WHEN OTHERS THEN
+         ROLLBACK;
+   END;
+END LOG_STEP;
+------------------------------------------------------------------------------------------
+
 FUNCTION LOAD_SHIP_COST
 (
    O_error_message IN OUT RTK_ERRORS.RTK_TEXT%TYPE
@@ -361,35 +696,44 @@ IS
    L_curr_watermark    TIMESTAMP;
    L_rows_loaded       NUMBER := 0;
 
-   L_spec_from         NUMBER;
-   L_fixed_from        NUMBER;
-   L_value_pct         NUMBER;
    L_net_unit_cost     NUMBER;
    L_grp_key           VARCHAR2(400);
    L_idx               VARCHAR2(400);
+   L_line_key          VARCHAR2(400);
+
+   -- step statistics
+   L_run_id            NUMBER := TO_NUMBER(TO_CHAR(SYSTIMESTAMP, 'YYYYMMDDHH24MISSFF3'));
+   L_t0                NUMBER;
+   L_t_run             NUMBER := DBMS_UTILITY.GET_TIME;
+   L_t_v1              NUMBER := 0;
+   L_cnt               NUMBER;
+   L_found             NUMBER;
+   L_v1_lines          NUMBER := 0;
+   L_booked_lines      NUMBER := 0;
 
    UPCHRG_CALC_ERROR       EXCEPTION;
 
    ------------------------------------------------------------------
-   -- One row per SHIPSKU line (shipment / item / SEQ_NO, with SHIP_DATE), plus
-   -- the distro attributes the up-charge engine needs. Split into a
-   -- TSF branch and an ALLOC branch (UNION ALL), following the same
-   -- pattern as STOCK_ORDER_RECONCILE_SQL's C_ITEM cursor, because the
-   -- charge tables are keyed on these from/to locations:
-   --
-   --  Branch 1 - Transfers  (SHIPSKU.DISTRO_TYPE = 'T') -> TSFDETAIL_CHRG
-   --     from = TSFHEAD.FROM_LOC (virtual WH)
-   --     to   = TSFHEAD.TO_LOC
-   --     seq  = MIN(TSFDETAIL.TSF_SEQ_NO) of the item on the transfer
-   --            (scalar subquery, so SHIPSKU lines are never repeated)
-   --
-   --  Branch 2 - Allocations (SHIPSKU.DISTRO_TYPE = 'A') -> ALLOC_CHRG
-   --     from = ALLOC_HEADER.WH (virtual WH; drives value-based comps)
-   --     to   = ALLOC_DETAIL.TO_LOC: the store itself, or the virtual
-   --            WH whose PHYSICAL_WH is SHIPMENT.TO_LOC
-   --     ALLOC_CHRG is keyed on ALLOC_NO + TO_LOC + ITEM (+ PACK_ITEM)
+   -- Driving cursor: one row per SHIPSKU line of the shipments whose ASN was created
+   -- in this run's window. Kept to what every line needs:
+   --   RUN_SHIP  : the run's shipments from ALS_INT_ASN_STG (drives the query)
+   --   SHIPMENT / SHIPSKU / WH (physical from, legacy name, currency) / item / division
+   --   from virtual WH of the distro (TSFHEAD.FROM_LOC / ALLOC_HEADER.WH), filtered on
+   --   WH.TSF_ENTITY_ID = LP_tsf_entity_id (replaces the ALS_INT_CROSS_REF lookup)
+   -- TSFDETAIL, ALLOC_DETAIL and the charge tables are read only in GET_NET_COST_V1,
+   -- for lines with no TRAN_DATA posting. ALLOC_DETAIL is no longer joined here, so an
+   -- allocation to two virtual WHs of one physical WH cannot repeat a SHIPSKU line.
    ------------------------------------------------------------------
    CURSOR C_SHIP_LINES IS
+      WITH RUN_SHIP AS
+      (
+         SELECT /*+ MATERIALIZE */ DISTINCT ASN.SHIPMENT_NO
+           FROM ALS_INT_ASN_STG ASN
+          WHERE ASN.DOC_TYPE         = 'TSF'
+            AND ASN.ACTION_TYPE      = 'Create'
+            AND ASN.CREATE_DATETIME  >  L_last_update_date
+            AND ASN.CREATE_DATETIME  <= L_curr_watermark
+      )
       -------------------------------------------------------------
       -- Branch 1 : Transfers
       -------------------------------------------------------------
@@ -403,50 +747,32 @@ IS
              SUBSTR(DV.DIV_NAME,1,3)         BRAND,
              NVL(SK.QTY_EXPECTED,0)          QTY_EXPECTED,
              SK.UNIT_COST,
-             SK.SEQ_NO                       SHIP_SEQ_NO,
              SH.SHIP_DATE,
+             SH.TO_LOC                       SHIP_TO_LOC,
              SK.DISTRO_TYPE,
              SK.DISTRO_NO,
-             (SELECT MIN(TD.TSF_SEQ_NO)
-                FROM TSFDETAIL TD
-               WHERE TD.TSF_NO = SK.DISTRO_NO
-                 AND TD.ITEM   = SK.ITEM)    TSF_SEQ_NO,
              TH.FROM_LOC                     CHRG_FROM_LOC,
-             TH.FROM_LOC_TYPE                CHRG_FROM_LOC_TYPE,
-             TH.TO_LOC                       CHRG_TO_LOC,
-             TH.TO_LOC_TYPE                  CHRG_TO_LOC_TYPE
-        FROM SHIPMENT           SH,
+             TH.FROM_LOC_TYPE                CHRG_FROM_LOC_TYPE
+        FROM RUN_SHIP           RS,
+             SHIPMENT           SH,
              SHIPSKU            SK,
              WH                 W,
              ALS_INT_HB_ATTRIBS HB,
              V_ITEM_MASTER      IM,
              DIVISION           DV,
-             TSFHEAD            TH
-       WHERE SH.SHIPMENT      = SK.SHIPMENT
-         AND SH.FROM_LOC      = W.WH
-         AND SK.ITEM          = IM.ITEM
-         AND IM.DIVISION      = DV.DIVISION
-         AND SK.ITEM          = HB.RMS_ITEM_ID(+)
+             TSFHEAD            TH,
+             WH                 FW
+       WHERE SH.SHIPMENT      = RS.SHIPMENT_NO
+         AND SK.SHIPMENT      = SH.SHIPMENT
          AND SH.FROM_LOC_TYPE = 'W'
-         -- ASN created in this run's window (filter only: one row per SHIPSKU line)
-         AND EXISTS (SELECT 1
-                       FROM ALS_INT_ASN_STG ASN
-                      WHERE ASN.SHIPMENT_NO      = SH.SHIPMENT
-                        AND ASN.DOC_TYPE         = 'TSF'
-                        AND ASN.ACTION_TYPE      = 'Create'
-                        AND ASN.CREATE_DATETIME  >  L_last_update_date
-                        AND ASN.CREATE_DATETIME  <= L_curr_watermark)
-         -- From WH enabled for the item's brand. Cross-ref has one row per
-         -- brand and per virtual WH for each physical WH, so filter only.
-         AND EXISTS (SELECT 1
-                       FROM ALS_INT_CROSS_REF XR
-                      WHERE XR.ENTITY_TYPE   = 'WAREHOUSE'
-                        AND XR.ATTRIBUTE_1   = TO_CHAR(W.WH)
-                        AND XR.BRAND         = SUBSTR(DV.DIV_NAME,1,3)
-                        AND XR.ATTRIBUTE_36  = 'Y')
-         --
+         AND W.WH             = SH.FROM_LOC
+         AND IM.ITEM          = SK.ITEM
+         AND DV.DIVISION      = IM.DIVISION
+         AND HB.RMS_ITEM_ID(+)= SK.ITEM
          AND SK.DISTRO_TYPE   = 'T'
-         AND SK.DISTRO_NO     = TH.TSF_NO
+         AND TH.TSF_NO        = SK.DISTRO_NO
+         AND FW.WH            = TH.FROM_LOC
+         AND FW.TSF_ENTITY_ID = LP_tsf_entity_id
       UNION ALL
       -------------------------------------------------------------
       -- Branch 2 : Allocations
@@ -461,63 +787,51 @@ IS
              SUBSTR(DV.DIV_NAME,1,3)         BRAND,
              NVL(SK.QTY_EXPECTED,0)          QTY_EXPECTED,
              SK.UNIT_COST,
-             SK.SEQ_NO                       SHIP_SEQ_NO,
              SH.SHIP_DATE,
+             SH.TO_LOC                       SHIP_TO_LOC,
              SK.DISTRO_TYPE,
              SK.DISTRO_NO,
-             NULL                            TSF_SEQ_NO,
              AH.WH                           CHRG_FROM_LOC,
-             'W'                             CHRG_FROM_LOC_TYPE,
-             AD.TO_LOC                       CHRG_TO_LOC,
-             AD.TO_LOC_TYPE                  CHRG_TO_LOC_TYPE
-        FROM SHIPMENT           SH,
+             'W'                             CHRG_FROM_LOC_TYPE
+        FROM RUN_SHIP           RS,
+             SHIPMENT           SH,
              SHIPSKU            SK,
              WH                 W,
              ALS_INT_HB_ATTRIBS HB,
              V_ITEM_MASTER      IM,
              DIVISION           DV,
              ALLOC_HEADER       AH,
-             ALLOC_DETAIL       AD,
-             WH                 VW
-       WHERE SH.SHIPMENT      = SK.SHIPMENT
-         AND SH.FROM_LOC      = W.WH
-         AND SK.ITEM          = IM.ITEM
-         AND IM.DIVISION      = DV.DIVISION
-         AND SK.ITEM          = HB.RMS_ITEM_ID(+)
+             WH                 FW
+       WHERE SH.SHIPMENT      = RS.SHIPMENT_NO
+         AND SK.SHIPMENT      = SH.SHIPMENT
          AND SH.FROM_LOC_TYPE = 'W'
-         -- ASN created in this run's window (filter only: one row per SHIPSKU line)
-         AND EXISTS (SELECT 1
-                       FROM ALS_INT_ASN_STG ASN
-                      WHERE ASN.SHIPMENT_NO      = SH.SHIPMENT
-                        AND ASN.DOC_TYPE         = 'TSF'
-                        AND ASN.ACTION_TYPE      = 'Create'
-                        AND ASN.CREATE_DATETIME  >  L_last_update_date
-                        AND ASN.CREATE_DATETIME  <= L_curr_watermark)
-         -- From WH enabled for the item's brand. Cross-ref has one row per
-         -- brand and per virtual WH for each physical WH, so filter only.
-         AND EXISTS (SELECT 1
-                       FROM ALS_INT_CROSS_REF XR
-                      WHERE XR.ENTITY_TYPE   = 'WAREHOUSE'
-                        AND XR.ATTRIBUTE_1   = TO_CHAR(W.WH)
-                        AND XR.BRAND         = SUBSTR(DV.DIV_NAME,1,3)
-                        AND XR.ATTRIBUTE_36  = 'Y')
-         --
+         AND W.WH             = SH.FROM_LOC
+         AND IM.ITEM          = SK.ITEM
+         AND DV.DIVISION      = IM.DIVISION
+         AND HB.RMS_ITEM_ID(+)= SK.ITEM
          AND SK.DISTRO_TYPE   = 'A'
-         AND SK.DISTRO_NO     = AH.ALLOC_NO
-         AND SK.ITEM          = AH.ITEM
-         AND AH.ALLOC_NO      = AD.ALLOC_NO
-         -- Store: AD.TO_LOC = shipment to-loc.
-         -- WH   : AD.TO_LOC is the virtual WH under the shipment's physical WH.
-         -- (same resolution as STOCK_ORDER_RECONCILE_SQL C_ITEM allocation branch)
-         AND AD.TO_LOC        = DECODE(AD.TO_LOC_TYPE, 'W', VW.WH, SH.TO_LOC)
-         AND VW.WH(+)         = AD.TO_LOC
-         AND VW.PHYSICAL_WH(+)= SH.TO_LOC;
+         AND AH.ALLOC_NO      = SK.DISTRO_NO
+         AND AH.ITEM          = SK.ITEM
+         AND FW.WH            = AH.WH
+         AND FW.TSF_ENTITY_ID = LP_tsf_entity_id;
 
    TYPE T_LINE_TAB IS TABLE OF C_SHIP_LINES%ROWTYPE;
-   L_lines             T_LINE_TAB;
+   L_batch             T_LINE_TAB;
+   L_lines             T_LINE_TAB := T_LINE_TAB();
+
+   -- Shipments still to look up in a TRAN_DATA table, with their ship date
+   TYPE T_TAB_LIST  IS TABLE OF VARCHAR2(30);
+   L_tables            T_TAB_LIST := T_TAB_LIST('TRAN_DATA', 'IF_TRAN_DATA');
+   TYPE T_DATE_MAP  IS TABLE OF DATE INDEX BY VARCHAR2(40);
+   L_need              T_DATE_MAP;
+   L_ship_key          VARCHAR2(40);
+   L_ship_list         VARCHAR2(32767);
+   L_list_cnt          PLS_INTEGER;
+   L_d_from            DATE;
+   L_d_to              DATE;
 
    ------------------------------------------------------------------
-   -- Aggregation buffer (replaces the GROUP BY of the old INSERT)
+   -- Aggregation buffer
    ------------------------------------------------------------------
    TYPE T_AGG_REC IS RECORD
    (
@@ -545,16 +859,17 @@ BEGIN
    LP_spec_cache.DELETE;
    LP_fixed_cache.DELETE;
    LP_pct_cache.DELETE;
+   LP_booked_cache.DELETE;
+   DBMS_APPLICATION_INFO.SET_MODULE('ALS_INT_CI_SHIP_COST_PKG', 'START');
 
    ------------------------------------------------------------------
-   -- Set current watermark (always SYSDATE - 60 seconds)
+   -- Step 1: watermark (current = SYSDATE - 60 seconds; previous from delta control)
    ------------------------------------------------------------------
+   L_t0 := DBMS_UTILITY.GET_TIME;
+   DBMS_APPLICATION_INFO.SET_ACTION('1 WATERMARK');
    L_curr_watermark :=
       SYSTIMESTAMP - NUMTODSINTERVAL(60,'SECOND');
 
-   ------------------------------------------------------------------
-   -- Get previous watermark
-   ------------------------------------------------------------------
    BEGIN
       SELECT MAX_UPDATE_DATETIME
         INTO L_last_update_date
@@ -566,9 +881,16 @@ BEGIN
          L_last_update_date :=
             SYSTIMESTAMP - NUMTODSINTERVAL(1,'DAY');
    END;
+   LOG_STEP(L_run_id, 1, 'WATERMARK', NULL, L_t0,
+            TO_CHAR(L_last_update_date, 'DD-MON-YY HH24:MI:SS') || ' -> ' ||
+            TO_CHAR(L_curr_watermark, 'DD-MON-YY HH24:MI:SS') ||
+            CASE WHEN NOT LP_use_tran_data THEN ' (V1: TRAN_DATA lookup off)' END);
+
    ------------------------------------------------------------------
-   -- Archive Processed Records and Purge from Main Table
+   -- Step 2: archive processed records and purge them from the main table
    ------------------------------------------------------------------
+   L_t0 := DBMS_UTILITY.GET_TIME;
+   DBMS_APPLICATION_INFO.SET_ACTION('2 ARCHIVE');
    INSERT INTO ALS_INT_CI_SHIP_COST_HIST
    (
       SHIPMENT_NO,
@@ -602,97 +924,158 @@ BEGIN
 
    DELETE FROM ALS_INT_CI_SHIP_COST
    WHERE PROCESS_STATUS = 'C';
+   LOG_STEP(L_run_id, 2, 'ARCHIVE', SQL%ROWCOUNT, L_t0);
+
    ------------------------------------------------------------------
-   -- Read shipment lines, strip up-charges, aggregate
+   -- Step 3: driving cursor, all lines of the run (bulk, 1000 at a time)
    ------------------------------------------------------------------
+   L_t0 := DBMS_UTILITY.GET_TIME;
+   DBMS_APPLICATION_INFO.SET_ACTION('3 DRIVING CURSOR');
    OPEN C_SHIP_LINES;
    LOOP
-      FETCH C_SHIP_LINES BULK COLLECT INTO L_lines LIMIT 1000;
-      EXIT WHEN L_lines.COUNT = 0;
-
-      FOR i IN 1 .. L_lines.COUNT LOOP
-
-         -- Net unit cost = the cost RMS booked on tran 32 / 38 for this SHIPSKU line:
-         --    (UNIT_COST - specific - price-based value charges) / (1 + value %)
-         -- (see GET_CHRG_SPLIT). Not rounded per line; SHIP_COST is rounded once.
-         L_net_unit_cost := NULL;
-         if L_lines(i).UNIT_COST is NOT NULL then
-            L_spec_from  := 0;
-            L_fixed_from := 0;
-            L_value_pct  := 0;
-            -- No from/to pair resolved (TSFHEAD / ALLOC_HEADER+ALLOC_DETAIL not
-            -- found) means there are no charge rows to read.
-            if L_lines(i).DISTRO_TYPE in ('T', 'A')
-               and L_lines(i).CHRG_FROM_LOC is NOT NULL
-               and L_lines(i).CHRG_TO_LOC   is NOT NULL then
-               if GET_CHRG_SPLIT(O_error_message,
-                                 L_spec_from,
-                                 L_fixed_from,
-                                 L_value_pct,
-                                 L_lines(i).DISTRO_TYPE,
-                                 L_lines(i).DISTRO_NO,
-                                 L_lines(i).TSF_SEQ_NO,
-                                 L_lines(i).SHIP_DATE,
-                                 L_lines(i).RMS_ITEM,
-                                 L_lines(i).CHRG_FROM_LOC,
-                                 L_lines(i).CHRG_FROM_LOC_TYPE,
-                                 L_lines(i).CHRG_TO_LOC,
-                                 L_lines(i).CHRG_TO_LOC_TYPE) = FALSE then
-                  RAISE UPCHRG_CALC_ERROR;
-               end if;
-            end if;
-
-            L_net_unit_cost := (L_lines(i).UNIT_COST - L_spec_from - L_fixed_from)
-                               / (1 + L_value_pct);
-         end if;
-
-         -- Same grouping as the previous GROUP BY
-         L_grp_key := L_lines(i).SHIPMENT        || '|' ||
-                      L_lines(i).BOL_NO          || '|' ||
-                      L_lines(i).CI_ITEM         || '|' ||
-                      L_lines(i).FROM_LOC        || '|' ||
-                      L_lines(i).LEGACY_FROM_LOC || '|' ||
-                      L_lines(i).CURRENCY_CODE   || '|' ||
-                      L_lines(i).BRAND;
-
-         if NOT L_agg_map.EXISTS(L_grp_key) then
-            L_agg_map(L_grp_key).SHIPMENT        := L_lines(i).SHIPMENT;
-            L_agg_map(L_grp_key).BOL_NO          := L_lines(i).BOL_NO;
-            L_agg_map(L_grp_key).ITEM            := L_lines(i).CI_ITEM;
-            L_agg_map(L_grp_key).FROM_LOC        := L_lines(i).FROM_LOC;
-            L_agg_map(L_grp_key).LEGACY_FROM_LOC := L_lines(i).LEGACY_FROM_LOC;
-            L_agg_map(L_grp_key).CURRENCY_CODE   := L_lines(i).CURRENCY_CODE;
-            L_agg_map(L_grp_key).BRAND           := L_lines(i).BRAND;
-            L_agg_map(L_grp_key).SHIP_QTY        := 0;
-            L_agg_map(L_grp_key).COST_EXT        := 0;
-            L_agg_map(L_grp_key).COST_QTY        := 0;
-            L_agg_map(L_grp_key).COST_SUM        := 0;
-            L_agg_map(L_grp_key).COST_CNT        := 0;
-         end if;
-
-         L_agg_map(L_grp_key).SHIP_QTY := L_agg_map(L_grp_key).SHIP_QTY + L_lines(i).QTY_EXPECTED;
-
-         -- Quantity-weighted average of the net unit cost across all
-         -- distros/cartons of the item on the shipment:
-         --    SHIP_COST = SUM(net_unit_cost * qty) / SUM(qty)
-         -- Lines with no SHIPSKU.UNIT_COST are excluded from both sides.
-         if L_net_unit_cost is NOT NULL then
-            L_agg_map(L_grp_key).COST_EXT := L_agg_map(L_grp_key).COST_EXT
-                                             + (L_net_unit_cost * L_lines(i).QTY_EXPECTED);
-            L_agg_map(L_grp_key).COST_QTY := L_agg_map(L_grp_key).COST_QTY + L_lines(i).QTY_EXPECTED;
-            L_agg_map(L_grp_key).COST_SUM := L_agg_map(L_grp_key).COST_SUM + L_net_unit_cost;
-            L_agg_map(L_grp_key).COST_CNT := L_agg_map(L_grp_key).COST_CNT + 1;
-         end if;
-
+      FETCH C_SHIP_LINES BULK COLLECT INTO L_batch LIMIT 1000;
+      EXIT WHEN L_batch.COUNT = 0;
+      FOR i IN 1 .. L_batch.COUNT LOOP
+         L_lines.EXTEND;
+         L_lines(L_lines.COUNT) := L_batch(i);
       END LOOP;
-
       EXIT WHEN C_SHIP_LINES%NOTFOUND;
    END LOOP;
    CLOSE C_SHIP_LINES;
+   LOG_STEP(L_run_id, 3, 'DRIVING CURSOR', L_lines.COUNT, L_t0);
 
    ------------------------------------------------------------------
-   -- Populate Shipment Cost Stage
+   -- Steps 4-5: booked cost, set-based. TRAN_DATA first; IF_TRAN_DATA only for the
+   -- shipments that still have a line without a posting. Each table is read once per
+   -- block of up to 500 shipments. TRAN_DATA_HISTORY is not read (see SOP in the
+   -- change history).
    ------------------------------------------------------------------
+   if LP_use_tran_data then
+      FOR t IN 1 .. L_tables.COUNT LOOP
+         L_t0    := DBMS_UTILITY.GET_TIME;
+         DBMS_APPLICATION_INFO.SET_ACTION((3 + t) || ' BOOKED ' || L_tables(t));
+         L_found := 0;
+         L_need.DELETE;
+         FOR i IN 1 .. L_lines.COUNT LOOP
+            if L_lines(i).CHRG_FROM_LOC is NOT NULL
+               and NOT LP_booked_cache.EXISTS(BOOKED_KEY(L_lines(i).SHIPMENT,
+                                                         L_lines(i).DISTRO_NO,
+                                                         L_lines(i).RMS_ITEM)) then
+               L_need(TO_CHAR(L_lines(i).SHIPMENT)) := TRUNC(L_lines(i).SHIP_DATE);
+            end if;
+         END LOOP;
+         L_cnt := L_need.COUNT;
+
+         L_ship_key  := L_need.FIRST;
+         L_ship_list := NULL;
+         L_list_cnt  := 0;
+         L_d_from    := NULL;
+         L_d_to      := NULL;
+         WHILE L_ship_key IS NOT NULL LOOP
+            L_ship_list := L_ship_list || CASE WHEN L_list_cnt > 0 THEN ',' END || L_ship_key;
+            L_list_cnt  := L_list_cnt + 1;
+            L_d_from    := LEAST(NVL(L_d_from, L_need(L_ship_key)), L_need(L_ship_key));
+            L_d_to      := GREATEST(NVL(L_d_to, L_need(L_ship_key)), L_need(L_ship_key));
+            L_ship_key  := L_need.NEXT(L_ship_key);
+
+            if L_list_cnt = 500 or L_ship_key IS NULL then
+               if LOAD_BOOKED_CHUNK(O_error_message,
+                                    L_found,
+                                    L_tables(t),
+                                    L_ship_list,
+                                    L_d_from - 1,
+                                    L_d_to + 7) = FALSE then
+                  RAISE UPCHRG_CALC_ERROR;
+               end if;
+               L_ship_list := NULL;
+               L_list_cnt  := 0;
+               L_d_from    := NULL;
+               L_d_to      := NULL;
+            end if;
+         END LOOP;
+         LOG_STEP(L_run_id, 3 + t, 'BOOKED ' || L_tables(t), L_found, L_t0,
+                  L_cnt || ' shipments queried, ' || L_found || ' item keys found');
+      END LOOP;
+   end if;
+
+   ------------------------------------------------------------------
+   -- Step 6: net cost per line (posting, else V1) and aggregation
+   ------------------------------------------------------------------
+   L_t0 := DBMS_UTILITY.GET_TIME;
+   DBMS_APPLICATION_INFO.SET_ACTION('6 NET COST + AGGREGATE');
+   FOR i IN 1 .. L_lines.COUNT LOOP
+
+      L_line_key := BOOKED_KEY(L_lines(i).SHIPMENT, L_lines(i).DISTRO_NO, L_lines(i).RMS_ITEM);
+
+      if L_lines(i).UNIT_COST is NULL then
+         L_net_unit_cost := NULL;
+      elsif LP_booked_cache.EXISTS(L_line_key) then
+         -- the amount RMS posted on tran 32 / 38 for this shipment / distro / item
+         L_net_unit_cost := LP_booked_cache(L_line_key);
+         L_booked_lines  := L_booked_lines + 1;
+      else
+         -- not posted in TRAN_DATA / IF_TRAN_DATA: V1 calculation
+         L_cnt := DBMS_UTILITY.GET_TIME;
+         if GET_NET_COST_V1(O_error_message,
+                            L_net_unit_cost,
+                            L_lines(i).DISTRO_TYPE,
+                            L_lines(i).DISTRO_NO,
+                            L_lines(i).RMS_ITEM,
+                            L_lines(i).UNIT_COST,
+                            L_lines(i).SHIP_DATE,
+                            L_lines(i).SHIP_TO_LOC,
+                            L_lines(i).CHRG_FROM_LOC,
+                            L_lines(i).CHRG_FROM_LOC_TYPE) = FALSE then
+            RAISE UPCHRG_CALC_ERROR;
+         end if;
+         L_t_v1     := L_t_v1 + (DBMS_UTILITY.GET_TIME - L_cnt);
+         L_v1_lines := L_v1_lines + 1;
+      end if;
+
+      L_grp_key := L_lines(i).SHIPMENT        || '|' ||
+                   L_lines(i).BOL_NO          || '|' ||
+                   L_lines(i).CI_ITEM         || '|' ||
+                   L_lines(i).FROM_LOC        || '|' ||
+                   L_lines(i).LEGACY_FROM_LOC || '|' ||
+                   L_lines(i).CURRENCY_CODE   || '|' ||
+                   L_lines(i).BRAND;
+
+      if NOT L_agg_map.EXISTS(L_grp_key) then
+         L_agg_map(L_grp_key).SHIPMENT        := L_lines(i).SHIPMENT;
+         L_agg_map(L_grp_key).BOL_NO          := L_lines(i).BOL_NO;
+         L_agg_map(L_grp_key).ITEM            := L_lines(i).CI_ITEM;
+         L_agg_map(L_grp_key).FROM_LOC        := L_lines(i).FROM_LOC;
+         L_agg_map(L_grp_key).LEGACY_FROM_LOC := L_lines(i).LEGACY_FROM_LOC;
+         L_agg_map(L_grp_key).CURRENCY_CODE   := L_lines(i).CURRENCY_CODE;
+         L_agg_map(L_grp_key).BRAND           := L_lines(i).BRAND;
+         L_agg_map(L_grp_key).SHIP_QTY        := 0;
+         L_agg_map(L_grp_key).COST_EXT        := 0;
+         L_agg_map(L_grp_key).COST_QTY        := 0;
+         L_agg_map(L_grp_key).COST_SUM        := 0;
+         L_agg_map(L_grp_key).COST_CNT        := 0;
+      end if;
+
+      L_agg_map(L_grp_key).SHIP_QTY := L_agg_map(L_grp_key).SHIP_QTY + L_lines(i).QTY_EXPECTED;
+
+      -- SHIP_COST = SUM(net_unit_cost * qty) / SUM(qty); lines without cost excluded
+      if L_net_unit_cost is NOT NULL then
+         L_agg_map(L_grp_key).COST_EXT := L_agg_map(L_grp_key).COST_EXT
+                                          + (L_net_unit_cost * L_lines(i).QTY_EXPECTED);
+         L_agg_map(L_grp_key).COST_QTY := L_agg_map(L_grp_key).COST_QTY + L_lines(i).QTY_EXPECTED;
+         L_agg_map(L_grp_key).COST_SUM := L_agg_map(L_grp_key).COST_SUM + L_net_unit_cost;
+         L_agg_map(L_grp_key).COST_CNT := L_agg_map(L_grp_key).COST_CNT + 1;
+      end if;
+
+   END LOOP;
+   LOG_STEP(L_run_id, 6, 'NET COST + AGGREGATE', L_lines.COUNT, L_t0,
+            L_booked_lines || ' lines from posting, ' || L_v1_lines || ' lines V1 (' ||
+            TO_CHAR(ROUND(L_t_v1 / 100, 2), 'FM99990.00') || ' sec in V1 / charge tables)');
+
+   ------------------------------------------------------------------
+   -- Step 7: populate shipment cost stage
+   ------------------------------------------------------------------
+   L_t0 := DBMS_UTILITY.GET_TIME;
+   DBMS_APPLICATION_INFO.SET_ACTION('7 INSERT');
    L_idx := L_agg_map.FIRST;
    WHILE L_idx IS NOT NULL LOOP
       L_agg_tab(L_agg_tab.COUNT + 1) := L_agg_map(L_idx);
@@ -741,10 +1124,13 @@ BEGIN
 
       L_rows_loaded := SQL%ROWCOUNT;
    end if;
+   LOG_STEP(L_run_id, 7, 'INSERT ALS_INT_CI_SHIP_COST', L_rows_loaded, L_t0);
 
    ------------------------------------------------------------------
-   -- Update Delta Control
+   -- Step 8: update delta control, commit
    ------------------------------------------------------------------
+   L_t0 := DBMS_UTILITY.GET_TIME;
+   DBMS_APPLICATION_INFO.SET_ACTION('8 WATERMARK + COMMIT');
    MERGE INTO ALS_INT_RMS_DEL_CTL D
    USING
    (
@@ -771,23 +1157,30 @@ BEGIN
       );
 
    COMMIT;
+   LOG_STEP(L_run_id, 8, 'WATERMARK + COMMIT', NULL, L_t0);
+   LOG_STEP(L_run_id, 9, 'TOTAL', L_rows_loaded, L_t_run);
 
    LP_spec_cache.DELETE;
    LP_fixed_cache.DELETE;
    LP_pct_cache.DELETE;
+   LP_booked_cache.DELETE;
+   DBMS_APPLICATION_INFO.SET_MODULE(NULL, NULL);
 
    RETURN TRUE;
 
 EXCEPTION
    WHEN UPCHRG_CALC_ERROR THEN
-      -- O_error_message already populated by UP_CHARGE_SQL / CURRENCY_SQL
+      -- O_error_message already populated
       if C_SHIP_LINES%ISOPEN then
          CLOSE C_SHIP_LINES;
       end if;
       ROLLBACK;
+      LOG_STEP(L_run_id, 99, 'FAILED', NULL, L_t_run, SUBSTR(O_error_message, 1, 400));
       LP_spec_cache.DELETE;
       LP_fixed_cache.DELETE;
       LP_pct_cache.DELETE;
+      LP_booked_cache.DELETE;
+      DBMS_APPLICATION_INFO.SET_MODULE(NULL, NULL);
       RETURN FALSE;
 
    WHEN OTHERS THEN
@@ -796,10 +1189,6 @@ EXCEPTION
       end if;
 
       ROLLBACK;
-      LP_spec_cache.DELETE;
-      LP_fixed_cache.DELETE;
-      LP_pct_cache.DELETE;
-
       O_error_message :=
          SQL_LIB.CREATE_MSG
          (
@@ -808,6 +1197,12 @@ EXCEPTION
             L_program,
             TO_CHAR(SQLCODE)
          );
+      LOG_STEP(L_run_id, 99, 'FAILED', NULL, L_t_run, SUBSTR(O_error_message, 1, 400));
+      LP_spec_cache.DELETE;
+      LP_fixed_cache.DELETE;
+      LP_pct_cache.DELETE;
+      LP_booked_cache.DELETE;
+      DBMS_APPLICATION_INFO.SET_MODULE(NULL, NULL);
 
       RETURN FALSE;
 
