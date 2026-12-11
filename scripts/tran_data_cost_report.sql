@@ -64,21 +64,21 @@ win AS (
 ),
 tran AS (
    SELECT 'TRAN_DATA' AS src, t.item, t.ref_pack_no, t.location, t.loc_type, t.tran_date,
-          t.tran_code, t.units, t.total_cost, t.ref_no_1, t.ref_no_2
+          t.tran_code, t.units, t.total_cost, t.total_retail, t.ref_no_1, t.ref_no_2
      FROM tran_data t, win
     WHERE t.tran_code IN (28, 29, 30, 32, 37, 38)
       AND t.item IN (SELECT item FROM items)
       AND t.tran_date BETWEEN win.d_from AND win.d_to
    UNION ALL
    SELECT 'IF_TRAN_DATA', t.item, t.ref_pack_no, t.location, t.loc_type, t.tran_date,
-          t.tran_code, t.units, t.total_cost, t.ref_no_1, t.ref_no_2
+          t.tran_code, t.units, t.total_cost, t.total_retail, t.ref_no_1, t.ref_no_2
      FROM if_tran_data t, win
     WHERE t.tran_code IN (28, 29, 30, 32, 37, 38)
       AND t.item IN (SELECT item FROM items)
       AND t.tran_date BETWEEN win.d_from AND win.d_to
    UNION ALL
    SELECT 'TRAN_DATA_HISTORY', t.item, t.ref_pack_no, t.location, t.loc_type, t.tran_date,
-          t.tran_code, t.units, t.total_cost, t.ref_no_1, t.ref_no_2
+          t.tran_code, t.units, t.total_cost, t.total_retail, t.ref_no_1, t.ref_no_2
      FROM tran_data_history t, win
     WHERE t.tran_code IN (28, 29, 30, 32, 37, 38)
       AND t.item IN (SELECT item FROM items)
@@ -96,6 +96,7 @@ comp AS (
           MIN(t.tran_date) AS tran_date,
           SUM(t.units)      AS units,
           SUM(t.total_cost) AS total_cost,
+          SUM(t.total_retail) AS total_retail,
           NVL(MAX(vpq.qty), 1) AS comp_qty
      FROM ship s
      JOIN tran t
@@ -114,7 +115,8 @@ booked AS (
           COUNT(*)                       AS components,
           MAX(units / comp_qty)          AS ship_units,
           MIN(units / comp_qty)          AS ship_units_min,
-          SUM(total_cost)                AS total_cost
+          SUM(total_cost)                AS total_cost,
+          SUM(total_retail)              AS total_retail
      FROM comp
     GROUP BY ship_item, distro_no, src, tran_code, location, ref_no_2
 )
@@ -141,6 +143,12 @@ SELECT s.item,
        CASE WHEN b.ship_units != b.ship_units_min THEN 'UNEVEN PACK COMPONENTS' END AS pack_check,
        b.total_cost,
        ROUND(b.total_cost / NULLIF(b.ship_units, 0), 4)                          AS booked_unit_cost,
+       b.total_retail,
+       ROUND(b.total_retail / NULLIF(b.ship_units, 0), 4)                        AS booked_unit_retail,
+       -- what V2 uses: TOTAL_RETAIL on tran 38, TOTAL_COST on tran 32
+       CASE b.tran_code WHEN 38 THEN ROUND(b.total_retail / NULLIF(b.ship_units, 0), 4)
+                        WHEN 32 THEN ROUND(b.total_cost   / NULLIF(b.ship_units, 0), 4)
+       END                                                                       AS v2_unit_amount,
        ROUND(s.shipsku_unit_cost - b.total_cost / NULLIF(b.ship_units, 0), 4)    AS shipsku_minus_booked
   FROM ship s
   LEFT JOIN booked b
@@ -175,7 +183,8 @@ SELECT cr.currency_code, cr.exchange_type, cr.effective_date, cr.exchange_rate,
                     transfer is SG / IC AND TSF_PRICE is set; otherwise value charges are
                     a % of the WAC at ship time.
        v2_booked  = what V2 reads: tran 32 / 38 at the from-loc, ref_no_1 = distro,
-                    ref_no_2 = shipment, units > 0, from the first of TRAN_DATA,
+                    ref_no_2 = shipment, units > 0, amount = TOTAL_RETAIL on 38 /
+                    TOTAL_COST on 32, from the first of TRAN_DATA,
                     IF_TRAN_DATA, TRAN_DATA_HISTORY that has rows; per item / component
                     SUM(total_cost) / SUM(units) over its carton rows (total_cost is
                     rounded per carton, so one carton alone can be off), pack =
@@ -244,13 +253,13 @@ split AS (
     GROUP BY l.seq_no
 ),
 td AS (
-   SELECT 1 AS prio, t.item, t.ref_pack_no, t.location, t.tran_date, t.tran_code, t.units, t.total_cost, t.ref_no_1, t.ref_no_2 FROM tran_data t
+   SELECT 1 AS prio, t.item, t.ref_pack_no, t.location, t.tran_date, t.tran_code, t.units, t.total_cost, t.total_retail, t.ref_no_1, t.ref_no_2 FROM tran_data t
     WHERE t.ref_no_2 = &shipment_no AND t.tran_code IN (32, 38) AND t.units > 0
    UNION ALL
-   SELECT 2, t.item, t.ref_pack_no, t.location, t.tran_date, t.tran_code, t.units, t.total_cost, t.ref_no_1, t.ref_no_2 FROM if_tran_data t
+   SELECT 2, t.item, t.ref_pack_no, t.location, t.tran_date, t.tran_code, t.units, t.total_cost, t.total_retail, t.ref_no_1, t.ref_no_2 FROM if_tran_data t
     WHERE t.ref_no_2 = &shipment_no AND t.tran_code IN (32, 38) AND t.units > 0
    UNION ALL
-   SELECT 3, t.item, t.ref_pack_no, t.location, t.tran_date, t.tran_code, t.units, t.total_cost, t.ref_no_1, t.ref_no_2 FROM tran_data_history t
+   SELECT 3, t.item, t.ref_pack_no, t.location, t.tran_date, t.tran_code, t.units, t.total_cost, t.total_retail, t.ref_no_1, t.ref_no_2 FROM tran_data_history t
     WHERE t.ref_no_2 = &shipment_no AND t.tran_code IN (32, 38) AND t.units > 0
       AND t.tran_date BETWEEN (SELECT TRUNC(ship_date) - 1 FROM shipment WHERE shipment = &shipment_no)
                           AND (SELECT TRUNC(ship_date) + 7 FROM shipment WHERE shipment = &shipment_no)
@@ -258,7 +267,8 @@ td AS (
 -- carton rows of each SHIPSKU line, per source table
 bk_rows AS (
    SELECT l.seq_no, d.prio, d.item,
-          d.total_cost, d.units,
+          CASE WHEN d.tran_code = 38 THEN d.total_retail ELSE d.total_cost END AS total_cost,
+          d.units,
           NVL(v.qty, 1)          AS comp_qty,
           COUNT(*) OVER (PARTITION BY l.seq_no, d.prio) AS rows_in_src
      FROM ln l

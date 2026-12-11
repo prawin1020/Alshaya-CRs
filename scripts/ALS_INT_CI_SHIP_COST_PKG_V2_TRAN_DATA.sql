@@ -87,6 +87,19 @@ create or replace PACKAGE BODY ALS_INT_CI_SHIP_COST_PKG AS
 --      pack  : SUM over components of (SUM(total_cost) / SUM(units)) * qty in pack;
 --              used only if every component of the pack (V_PACKSKU_QTY) is found.
 --   Not rounded per line; SHIP_COST is rounded to 4 decimals once.
+--
+-- 11-Dec-2026  V2 performance + tran 38 amount.
+--
+--   Production: one day of shipments took about an hour. The lookup ran one TRAN_DATA
+--   query per SHIPSKU line (REF_NO_1 / REF_NO_2 are not indexed in RMS: a full scan per
+--   line), and each line not found went on to scan IF_TRAN_DATA and TRAN_DATA_HISTORY.
+--   Now:
+--     - all lines of the run are read first;
+--     - each TRAN_DATA table is read ONCE per block of up to 500 shipments
+--       (REF_NO_2 IN (...), tran_date window of the block), and only for shipments
+--       that still have a line without a booked cost (LOAD_BOOKED_CHUNK);
+--     - lines then pick their cost from memory (LP_booked_cache, BOOKED_KEY).
+--   Tran 38 is priced from TOTAL_RETAIL (tran 32 from TOTAL_COST).
 --   If nothing is found the line falls back to the V1 calculation (GET_CHRG_SPLIT).
 --   A table that does not exist in the schema (ORA-00942) is skipped.
 --   TRAN_DATA_HISTORY is large: the lookup needs tran_date partition pruning or an
@@ -100,7 +113,7 @@ TYPE T_CHRG_CACHE IS TABLE OF NUMBER INDEX BY VARCHAR2(400);
 LP_spec_cache   T_CHRG_CACHE;
 LP_fixed_cache  T_CHRG_CACHE;
 LP_pct_cache    T_CHRG_CACHE;
--- Booked cost per shipment / distro / item / from-loc (NULL = not posted), V2 only.
+-- Booked cost per shipment / distro / from-loc / item (only keys found), V2 only.
 -- Declared here: in a package body all variables must come before the first subprogram.
 LP_booked_cache T_CHRG_CACHE;
 
@@ -379,102 +392,108 @@ END GET_CHRG_SPLIT;
 ------------------------------------------------------------------------------------------
 
 ------------------------------------------------------------------------------------------
--- Function : GET_BOOKED_COST
--- Purpose  : Unit cost (from-loc currency) RMS posted on tran 32 / 38 for a shipment /
---            distro / item, read from TRAN_DATA, else IF_TRAN_DATA, else TRAN_DATA_HISTORY,
---            over all carton rows per item / component (see change history).
---            O_unit_cost is NULL when no posting is found. Dynamic SQL so the package
---            compiles in schemas where one of the tables is absent or not granted.
+-- Function : BOOKED_KEY
+-- Purpose  : Key of LP_booked_cache. Same expression for the TRAN_DATA rows and the
+--            SHIPSKU lines: shipment | distro | from-loc (virtual WH) | SHIPSKU item.
 ------------------------------------------------------------------------------------------
-FUNCTION GET_BOOKED_COST
+FUNCTION BOOKED_KEY
+(
+   I_shipment   IN NUMBER,
+   I_distro_no  IN NUMBER,
+   I_from_loc   IN NUMBER,
+   I_item       IN VARCHAR2
+)
+RETURN VARCHAR2
+IS
+BEGIN
+   return TO_CHAR(I_shipment) || '|' || TO_CHAR(I_distro_no) || '|' ||
+          TO_CHAR(I_from_loc) || '|' || I_item;
+END BOOKED_KEY;
+------------------------------------------------------------------------------------------
+
+------------------------------------------------------------------------------------------
+-- Function : LOAD_BOOKED_CHUNK
+-- Purpose  : ONE set-based read of a TRAN_DATA table for a block of shipments (the run's
+--            shipments are read in blocks of up to 500). Fills LP_booked_cache with the
+--            unit cost (from-loc currency) RMS posted on tran 32 / 38, per shipment /
+--            distro / from-loc / SHIPSKU item:
+--               amount   : TOTAL_RETAIL for tran 38, TOTAL_COST for tran 32
+--               item     : SUM(amount) / SUM(units) over its carton rows
+--               pack     : SUM over components of (SUM(amount) / SUM(units)) * qty in
+--                          pack, only when every component (V_PACKSKU_QTY) is posted
+--            Keys already in the cache (found in an earlier table) are not overwritten.
+--            Dynamic SQL so the package compiles where a table is absent; a missing
+--            table (ORA-00942) is skipped.
+------------------------------------------------------------------------------------------
+FUNCTION LOAD_BOOKED_CHUNK
 (
    O_error_message   IN OUT RTK_ERRORS.RTK_TEXT%TYPE,
-   O_unit_cost       IN OUT NUMBER,
-   I_shipment        IN     SHIPMENT.SHIPMENT%TYPE,
-   I_distro_no       IN     SHIPSKU.DISTRO_NO%TYPE,
-   I_item            IN     SHIPSKU.ITEM%TYPE,
-   I_from_loc        IN     SHIPMENT.FROM_LOC%TYPE,
-   I_ship_date       IN     SHIPMENT.SHIP_DATE%TYPE
+   I_table           IN     VARCHAR2,
+   I_ship_list       IN     VARCHAR2,
+   I_date_from       IN     DATE,
+   I_date_to         IN     DATE
 )
 RETURN BOOLEAN
 IS
-   L_program     VARCHAR2(100) := 'ALS_INT_CI_SHIP_COST_PKG.GET_BOOKED_COST';
+   L_program     VARCHAR2(100) := 'ALS_INT_CI_SHIP_COST_PKG.LOAD_BOOKED_CHUNK';
+   L_sql         VARCHAR2(32767);
    L_key         VARCHAR2(400);
-   L_cost        NUMBER;
-   L_found_comps NUMBER;
-   L_need_comps  NUMBER;
-   L_sql         VARCHAR2(2000);
 
-   TYPE T_TAB_LIST IS TABLE OF VARCHAR2(30);
-   L_tables      T_TAB_LIST := T_TAB_LIST('TRAN_DATA', 'IF_TRAN_DATA', 'TRAN_DATA_HISTORY');
+   TYPE T_NUM_TAB IS TABLE OF NUMBER;
+   TYPE T_VC_TAB  IS TABLE OF VARCHAR2(25);
+   L_ship        T_NUM_TAB;
+   L_distro      T_NUM_TAB;
+   L_loc         T_NUM_TAB;
+   L_item        T_VC_TAB;
+   L_cost        T_NUM_TAB;
 
    TABLE_NOT_FOUND  EXCEPTION;
    PRAGMA EXCEPTION_INIT(TABLE_NOT_FOUND, -942);
 BEGIN
-   L_key := I_shipment || '|' || I_distro_no || '|' || I_item || '|' || I_from_loc;
+   L_sql := 'SELECT X.REF_NO_2, X.REF_NO_1, X.LOCATION, X.SHIP_ITEM, ' ||
+            '       SUM(X.UNIT_COST * X.COMP_QTY) ' ||
+            '  FROM (SELECT TD.REF_NO_2, TD.REF_NO_1, TD.LOCATION, ' ||
+            '               NVL(TD.REF_PACK_NO, TD.ITEM) SHIP_ITEM, ' ||
+            '               TD.ITEM, ' ||
+            '               SUM(CASE WHEN TD.TRAN_CODE = 38 THEN TD.TOTAL_RETAIL ' ||
+            '                        ELSE TD.TOTAL_COST END) / SUM(TD.UNITS) UNIT_COST, ' ||
+            '               MAX(NVL(V.QTY, 1)) COMP_QTY ' ||
+            '          FROM ' || I_table || ' TD, V_PACKSKU_QTY V ' ||
+            '         WHERE TD.REF_NO_2 IN (' || I_ship_list || ') ' ||
+            '           AND TD.TRAN_CODE IN (32, 38) ' ||
+            '           AND TD.UNITS     > 0 ' ||
+            '           AND TD.TRAN_DATE BETWEEN :d_from AND :d_to ' ||
+            '           AND V.PACK_NO(+) = TD.REF_PACK_NO ' ||
+            '           AND V.ITEM(+)    = TD.ITEM ' ||
+            '         GROUP BY TD.REF_NO_2, TD.REF_NO_1, TD.LOCATION, ' ||
+            '                  NVL(TD.REF_PACK_NO, TD.ITEM), TD.ITEM) X ' ||
+            ' GROUP BY X.REF_NO_2, X.REF_NO_1, X.LOCATION, X.SHIP_ITEM ' ||
+            'HAVING COUNT(*) = (SELECT GREATEST(COUNT(*), 1) FROM V_PACKSKU_QTY P ' ||
+            '                    WHERE P.PACK_NO = X.SHIP_ITEM)';
+   BEGIN
+      EXECUTE IMMEDIATE L_sql
+         BULK COLLECT INTO L_ship, L_distro, L_loc, L_item, L_cost
+         USING I_date_from, I_date_to;
+   EXCEPTION
+      WHEN TABLE_NOT_FOUND THEN
+         return TRUE;
+   END;
 
-   if LP_booked_cache.EXISTS(L_key) then
-      O_unit_cost := LP_booked_cache(L_key);
-      return TRUE;
-   end if;
-
-   O_unit_cost := NULL;
-
-   -- Components expected for a pack (1 for a non-pack item)
-   SELECT GREATEST(COUNT(*), 1)
-     INTO L_need_comps
-     FROM V_PACKSKU_QTY
-    WHERE PACK_NO = I_item;
-
-   FOR t IN 1 .. L_tables.COUNT LOOP
-      -- Unit cost per item / component over all its carton rows; packs are posted per
-      -- component with REF_PACK_NO = pack, so pack cost = SUM(component cost * qty in pack).
-      L_sql := 'SELECT SUM(X.UNIT_COST * X.COMP_QTY), COUNT(*) ' ||
-               '  FROM (SELECT SUM(TD.TOTAL_COST) / SUM(TD.UNITS) UNIT_COST, ' ||
-               '               MAX(NVL(V.QTY, 1))                COMP_QTY ' ||
-               '          FROM ' || L_tables(t) || ' TD, V_PACKSKU_QTY V ' ||
-               '         WHERE TD.TRAN_CODE IN (32, 38) ' ||
-               '           AND TD.LOCATION  = :loc ' ||
-               '           AND TD.REF_NO_1  = :distro ' ||
-               '           AND TD.REF_NO_2  = :shipment ' ||
-               '           AND TD.UNITS     > 0 ' ||
-               '           AND TD.TRAN_DATE BETWEEN :d_from AND :d_to ' ||
-               '           AND (   (TD.ITEM = :item AND TD.REF_PACK_NO IS NULL) ' ||
-               '                OR TD.REF_PACK_NO = :pack) ' ||
-               '           AND V.PACK_NO(+) = TD.REF_PACK_NO ' ||
-               '           AND V.ITEM(+)    = TD.ITEM ' ||
-               '         GROUP BY TD.ITEM) X';
-      BEGIN
-         EXECUTE IMMEDIATE L_sql
-            INTO L_cost, L_found_comps
-            USING I_from_loc,
-                  I_distro_no,
-                  I_shipment,
-                  TRUNC(I_ship_date) - 1,
-                  TRUNC(I_ship_date) + 7,
-                  I_item,
-                  I_item;
-      EXCEPTION
-         WHEN TABLE_NOT_FOUND THEN
-            L_cost        := NULL;
-            L_found_comps := 0;
-      END;
-
-      -- Found only if every component of a pack is posted in this table
-      if L_cost is NOT NULL and L_found_comps = L_need_comps then
-         O_unit_cost := L_cost;
-         EXIT;
+   FOR i IN 1 .. L_ship.COUNT LOOP
+      L_key := BOOKED_KEY(L_ship(i), L_distro(i), L_loc(i), L_item(i));
+      if NOT LP_booked_cache.EXISTS(L_key) then
+         LP_booked_cache(L_key) := L_cost(i);
       end if;
    END LOOP;
 
-   LP_booked_cache(L_key) := O_unit_cost;
    return TRUE;
 
 EXCEPTION
    WHEN OTHERS THEN
-      O_error_message := SQL_LIB.CREATE_MSG('PACKAGE_ERROR', SQLERRM, L_program, TO_CHAR(SQLCODE));
+      O_error_message := SQL_LIB.CREATE_MSG('PACKAGE_ERROR', SQLERRM || ' [' || I_table || ']',
+                                            L_program, TO_CHAR(SQLCODE));
       return FALSE;
-END GET_BOOKED_COST;
+END LOAD_BOOKED_CHUNK;
 ------------------------------------------------------------------------------------------
 
 FUNCTION LOAD_SHIP_COST
@@ -643,7 +662,21 @@ IS
          AND VW.PHYSICAL_WH(+)= SH.TO_LOC;
 
    TYPE T_LINE_TAB IS TABLE OF C_SHIP_LINES%ROWTYPE;
-   L_lines             T_LINE_TAB;
+   L_batch             T_LINE_TAB;
+   L_lines             T_LINE_TAB := T_LINE_TAB();
+
+   -- V2: shipments still to look up in the current TRAN_DATA table, with ship date range
+   TYPE T_TAB_LIST  IS TABLE OF VARCHAR2(30);
+   L_tables            T_TAB_LIST := T_TAB_LIST('TRAN_DATA', 'IF_TRAN_DATA', 'TRAN_DATA_HISTORY');
+   TYPE T_DATE_MAP  IS TABLE OF DATE INDEX BY VARCHAR2(40);
+   L_need_min          T_DATE_MAP;
+   L_need_max          T_DATE_MAP;
+   L_ship_key          VARCHAR2(40);
+   L_ship_list         VARCHAR2(32767);
+   L_list_cnt          PLS_INTEGER;
+   L_d_from            DATE;
+   L_d_to              DATE;
+   L_line_key          VARCHAR2(400);
 
    ------------------------------------------------------------------
    -- Aggregation buffer (replaces the GROUP BY of the old INSERT)
@@ -735,25 +768,81 @@ BEGIN
    ------------------------------------------------------------------
    -- Read shipment lines, strip up-charges, aggregate
    ------------------------------------------------------------------
+   -- 1. All lines of the run (bulk, 1000 at a time)
    OPEN C_SHIP_LINES;
    LOOP
-      FETCH C_SHIP_LINES BULK COLLECT INTO L_lines LIMIT 1000;
-      EXIT WHEN L_lines.COUNT = 0;
+      FETCH C_SHIP_LINES BULK COLLECT INTO L_batch LIMIT 1000;
+      EXIT WHEN L_batch.COUNT = 0;
+      FOR i IN 1 .. L_batch.COUNT LOOP
+         L_lines.EXTEND;
+         L_lines(L_lines.COUNT) := L_batch(i);
+      END LOOP;
+      EXIT WHEN C_SHIP_LINES%NOTFOUND;
+   END LOOP;
+   CLOSE C_SHIP_LINES;
 
+   -- 2. V2: booked cost, set-based. Each table is read once per block of up to 500
+   --    shipments, and only for shipments that still have a line without a booked
+   --    cost: TRAN_DATA, then IF_TRAN_DATA, then TRAN_DATA_HISTORY.
+   FOR t IN 1 .. L_tables.COUNT LOOP
+      L_need_min.DELETE;
+      L_need_max.DELETE;
       FOR i IN 1 .. L_lines.COUNT LOOP
+         if L_lines(i).DISTRO_TYPE in ('T', 'A')
+            and L_lines(i).CHRG_FROM_LOC is NOT NULL
+            and NOT LP_booked_cache.EXISTS(BOOKED_KEY(L_lines(i).SHIPMENT,
+                                                      L_lines(i).DISTRO_NO,
+                                                      L_lines(i).CHRG_FROM_LOC,
+                                                      L_lines(i).RMS_ITEM)) then
+            L_ship_key := TO_CHAR(L_lines(i).SHIPMENT);
+            if NOT L_need_min.EXISTS(L_ship_key) then
+               L_need_min(L_ship_key) := TRUNC(L_lines(i).SHIP_DATE);
+               L_need_max(L_ship_key) := TRUNC(L_lines(i).SHIP_DATE);
+            end if;
+         end if;
+      END LOOP;
 
-         -- V2: the cost RMS actually posted on tran 32 / 38 for this line.
+      EXIT WHEN L_need_min.COUNT = 0;
+
+      L_ship_key  := L_need_min.FIRST;
+      L_ship_list := NULL;
+      L_list_cnt  := 0;
+      WHILE L_ship_key IS NOT NULL LOOP
+         L_ship_list := L_ship_list || CASE WHEN L_list_cnt > 0 THEN ',' END || L_ship_key;
+         L_list_cnt  := L_list_cnt + 1;
+         L_d_from    := LEAST(NVL(L_d_from, L_need_min(L_ship_key)), L_need_min(L_ship_key));
+         L_d_to      := GREATEST(NVL(L_d_to, L_need_max(L_ship_key)), L_need_max(L_ship_key));
+         L_ship_key  := L_need_min.NEXT(L_ship_key);
+
+         if L_list_cnt = 500 or L_ship_key IS NULL then
+            if LOAD_BOOKED_CHUNK(O_error_message,
+                                 L_tables(t),
+                                 L_ship_list,
+                                 L_d_from - 1,
+                                 L_d_to + 7) = FALSE then
+               RAISE UPCHRG_CALC_ERROR;
+            end if;
+            L_ship_list := NULL;
+            L_list_cnt  := 0;
+            L_d_from    := NULL;
+            L_d_to      := NULL;
+         end if;
+      END LOOP;
+   END LOOP;
+
+   -- 3. Net cost per line, aggregate
+   FOR i IN 1 .. L_lines.COUNT LOOP
+
+         -- V2: the cost RMS actually posted on tran 32 / 38 for this line (preloaded).
          L_booked_cost := NULL;
          if L_lines(i).DISTRO_TYPE in ('T', 'A')
             and L_lines(i).CHRG_FROM_LOC is NOT NULL then
-            if GET_BOOKED_COST(O_error_message,
-                               L_booked_cost,
-                               L_lines(i).SHIPMENT,
-                               L_lines(i).DISTRO_NO,
-                               L_lines(i).RMS_ITEM,
-                               L_lines(i).CHRG_FROM_LOC,
-                               L_lines(i).SHIP_DATE) = FALSE then
-               RAISE UPCHRG_CALC_ERROR;
+            L_line_key := BOOKED_KEY(L_lines(i).SHIPMENT,
+                                     L_lines(i).DISTRO_NO,
+                                     L_lines(i).CHRG_FROM_LOC,
+                                     L_lines(i).RMS_ITEM);
+            if LP_booked_cache.EXISTS(L_line_key) then
+               L_booked_cost := LP_booked_cache(L_line_key);
             end if;
          end if;
 
@@ -834,11 +923,7 @@ BEGIN
             L_agg_map(L_grp_key).COST_CNT := L_agg_map(L_grp_key).COST_CNT + 1;
          end if;
 
-      END LOOP;
-
-      EXIT WHEN C_SHIP_LINES%NOTFOUND;
    END LOOP;
-   CLOSE C_SHIP_LINES;
 
    ------------------------------------------------------------------
    -- Populate Shipment Cost Stage
