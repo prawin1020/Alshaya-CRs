@@ -130,6 +130,10 @@ create or replace PACKAGE BODY ALS_INT_CI_SHIP_COST_PKG AS
 --     2 archive, 3 driving cursor, 4 TRAN_DATA, 5 IF_TRAN_DATA, 6 net cost + aggregate
 --     (V1 time shown separately), 7 insert, 8 watermark + commit, 9 total.
 --   - V1 and V2 are one source: the V1 file is this package with LP_use_tran_data FALSE.
+--   - UAT run failed with ERROR_CURR_LOCATION S 800077: the from-loc type was taken
+--     from TSFHEAD.FROM_LOC_TYPE. The from-loc is joined to WH (FW), so its type is
+--     now always 'W' (as for allocations). Errors in the V1 fallback now name the
+--     line (shipment / distro / item / from / ship-to) in the message and step log.
 ------------------------------------------------------------------------------------------
 
 ------------------------------------------------------------------------------------------
@@ -698,6 +702,7 @@ IS
    L_grp_key           VARCHAR2(400);
    L_idx               VARCHAR2(400);
    L_line_key          VARCHAR2(400);
+   L_line_ctx          VARCHAR2(400);   -- line being costed, for error messages
 
    -- step statistics
    L_run_id            NUMBER := TO_NUMBER(TO_CHAR(SYSTIMESTAMP, 'YYYYMMDDHH24MISSFF3'));
@@ -750,7 +755,9 @@ IS
              SK.DISTRO_TYPE,
              SK.DISTRO_NO,
              TH.FROM_LOC                     CHRG_FROM_LOC,
-             TH.FROM_LOC_TYPE                CHRG_FROM_LOC_TYPE
+             -- FW below proves the from-loc is a WH; TSFHEAD.FROM_LOC_TYPE is not used
+             -- (a 'S' there made CURRENCY_SQL.GET_CURR_LOC fail: ERROR_CURR_LOCATION).
+             'W'                             CHRG_FROM_LOC_TYPE
         FROM RUN_SHIP           RS,
              SHIPMENT           SH,
              SHIPSKU            SK,
@@ -1014,6 +1021,11 @@ BEGIN
       else
          -- not posted in TRAN_DATA / IF_TRAN_DATA: V1 calculation
          L_cnt := DBMS_UTILITY.GET_TIME;
+         L_line_ctx := 'shipment ' || L_lines(i).SHIPMENT ||
+                       ' distro '  || L_lines(i).DISTRO_TYPE || ' ' || L_lines(i).DISTRO_NO ||
+                       ' item '    || L_lines(i).RMS_ITEM ||
+                       ' from '    || L_lines(i).CHRG_FROM_LOC || '/' || L_lines(i).CHRG_FROM_LOC_TYPE ||
+                       ' ship to ' || L_lines(i).SHIP_TO_LOC;
          if GET_NET_COST_V1(O_error_message,
                             L_net_unit_cost,
                             L_lines(i).DISTRO_TYPE,
@@ -1027,6 +1039,7 @@ BEGIN
             RAISE UPCHRG_CALC_ERROR;
          end if;
          L_t_v1     := L_t_v1 + (DBMS_UTILITY.GET_TIME - L_cnt);
+         L_line_ctx := NULL;
          L_v1_lines := L_v1_lines + 1;
       end if;
 
@@ -1173,7 +1186,12 @@ EXCEPTION
          CLOSE C_SHIP_LINES;
       end if;
       ROLLBACK;
-      LOG_STEP(L_run_id, 99, 'FAILED', NULL, L_t_run, SUBSTR(O_error_message, 1, 400));
+      LOG_STEP(L_run_id, 99, 'FAILED', NULL, L_t_run,
+               SUBSTR(O_error_message || CASE WHEN L_line_ctx IS NOT NULL
+                                              THEN ' | ' || L_line_ctx END, 1, 400));
+      if L_line_ctx IS NOT NULL then
+         O_error_message := SUBSTR(O_error_message || ' | ' || L_line_ctx, 1, 255);
+      end if;
       LP_spec_cache.DELETE;
       LP_fixed_cache.DELETE;
       LP_pct_cache.DELETE;
@@ -1195,7 +1213,9 @@ EXCEPTION
             L_program,
             TO_CHAR(SQLCODE)
          );
-      LOG_STEP(L_run_id, 99, 'FAILED', NULL, L_t_run, SUBSTR(O_error_message, 1, 400));
+      LOG_STEP(L_run_id, 99, 'FAILED', NULL, L_t_run,
+               SUBSTR(O_error_message || CASE WHEN L_line_ctx IS NOT NULL
+                                              THEN ' | ' || L_line_ctx END, 1, 400));
       LP_spec_cache.DELETE;
       LP_fixed_cache.DELETE;
       LP_pct_cache.DELETE;
